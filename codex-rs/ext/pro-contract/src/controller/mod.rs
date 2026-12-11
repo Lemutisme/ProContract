@@ -107,7 +107,6 @@ impl ProContractExtension {
                 .iter()
                 .map(|environment| environment.environment_id.as_str())
                 .collect(),
-            mcp_server_count: config.mcp_servers.get().len(),
             notify_configured: config.notify.is_some(),
             hooks_enabled: config.features.enabled(Feature::CodexHooks),
         };

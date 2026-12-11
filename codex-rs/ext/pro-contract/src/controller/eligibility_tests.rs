@@ -49,7 +49,6 @@ fn facts(settings: &Settings) -> EligibilityFacts<'_> {
         persistent: true,
         settings: Some(settings),
         environment_ids: vec!["cleanroom"],
-        mcp_server_count: 0,
         notify_configured: false,
         hooks_enabled: false,
     }
@@ -121,10 +120,6 @@ fn any_other_environment_selection_abstains() {
 fn reachable_host_capabilities_abstain() {
     let settings = settings();
     let cases = [
-        EligibilityFacts {
-            mcp_server_count: 1,
-            ..facts(&settings)
-        },
         EligibilityFacts {
             notify_configured: true,
             ..facts(&settings)
