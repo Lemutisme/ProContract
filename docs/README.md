@@ -11,6 +11,7 @@
 | Go from a clone to graded ProgramBench runs | [Reproducing the experiments](PROCONTRACT_REPRODUCE.md) |
 | Build the fork from source and install the launcher | [Build and install](PROCONTRACT_RELEASE.md) |
 | Run tasks, supply context and inputs, inspect progress | [Launcher guide](../scripts/PROCODEX.md) |
+| Run tasks from a host that already isolates its workers, without a terminal | [Headless ProContract](PROCONTRACT_HEADLESS.md) |
 | Understand what the kernel owns and what the harness owns | [Kernel and evolvable harness](PROCONTRACT_LAYERS.md) |
 | Find the implementation and trace a call | [Code map](PROCONTRACT_CODE_MAP.md) |
 | Choose and run tests, and see the recorded run | [Testing](PROCONTRACT_TESTING.md), [test record](PROCONTRACT_TEST_RECORD.md) |
@@ -35,6 +36,7 @@ Entry documents:
 | [PROCONTRACT_TESTING.md](PROCONTRACT_TESTING.md) | The test commands in the repository and what each one needs. |
 | [PROCONTRACT_TEST_RECORD.md](PROCONTRACT_TEST_RECORD.md) | One run of the tests on this release: what passed, what was skipped, what was not run. |
 | [PROCODEX_STANDALONE.md](PROCODEX_STANDALONE.md) | Install the native client beside an existing Codex, under its own command name and state directory. |
+| [PROCONTRACT_HEADLESS.md](PROCONTRACT_HEADLESS.md) | Run tasks from a host that already isolates its workers: the headless driver's commands, protocol, deliveries, execution without Docker and snapshots. |
 | [PROCONTRACT_LAYERS.md](PROCONTRACT_LAYERS.md) | What belongs to the kernel and what to the evolvable harness, and where to put a change. |
 | [PROCONTRACT_CODE_MAP.md](PROCONTRACT_CODE_MAP.md) | Where the kernel, store, native extension, launcher and self-improvement runtime are implemented, with call paths. |
 | [PROCONTRACT_UPSTREAM_CHANGES.md](PROCONTRACT_UPSTREAM_CHANGES.md) | The upstream Codex files that this fork modifies. |
