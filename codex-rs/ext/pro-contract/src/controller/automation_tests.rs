@@ -67,6 +67,8 @@ struct FakePorts {
     capture_calls: Mutex<usize>,
     draft: &'static str,
     draft_gate: Option<Arc<Notify>>,
+    /// How many of the next drafter requests end with their worker turn aborted, as on shutdown.
+    draft_aborts: Mutex<usize>,
     draft_prompts: Mutex<Vec<String>>,
     /// The prober's second turn; `None` makes the prober fail.
     probe: Option<&'static str>,
@@ -115,6 +117,7 @@ impl FakePorts {
             capture_calls: Mutex::new(0),
             draft,
             draft_gate: None,
+            draft_aborts: Mutex::new(0),
             draft_prompts: Mutex::new(Vec::new()),
             probe: Some(PROBE),
             exploration_responses: Mutex::default(),
@@ -233,6 +236,13 @@ impl Ports for FakePorts {
                     self.draft_prompts.lock().unwrap().push(turn.prompt);
                     if let Some(gate) = &self.draft_gate {
                         gate.notified().await;
+                    }
+                    {
+                        let mut aborts = self.draft_aborts.lock().unwrap();
+                        if *aborts > 0 {
+                            *aborts -= 1;
+                            return Err(WorkerError::Aborted);
+                        }
                     }
                     Ok(self.draft.to_string())
                 }

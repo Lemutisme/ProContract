@@ -14,6 +14,7 @@ use serde::Deserialize;
 use super::ActiveContract;
 use super::Base;
 use super::EvidencePolicy;
+use super::NotVerifiedClass;
 use super::Phase;
 use super::STATUS_KIND;
 use super::StatusRecord;
@@ -29,7 +30,90 @@ struct Issued {
     capture_policy: Digest,
 }
 
+pub(super) const INTERRUPTED_ISSUANCE: &str =
+    "issuance was interrupted; it resumes from the original intake when the next turn starts";
+
 impl ThreadRuntime {
+    /// Issue the Contract of an admitted task whose issuance was interrupted: draft again from the
+    /// original intake and base, under the original grant (its deadline and spent allowance stand).
+    /// The new turn's text is not an intake. The journal records the resumption before the drafter
+    /// runs again, so the second Draft of one intake is never read as another task's. At most one
+    /// Contract follows: Issue is this responsibility's first command, applied once by the kernel.
+    pub(super) async fn resume_issuance(self: &std::sync::Arc<Self>, admission: Digest) {
+        let (text, base) = match self.original_intake(admission).await {
+            Ok(original) => original,
+            Err(reason) => {
+                self.not_verified(
+                    NotVerifiedClass::Infrastructure,
+                    &format!("interrupted issuance cannot resume: {reason}; no grant renewed"),
+                )
+                .await;
+                return;
+            }
+        };
+        let resumed = self
+            .append_event(
+                ExperimentKind::Execution,
+                /*check_pipeline*/ None,
+                serde_json::json!({
+                    "phase": "issuance_resumed",
+                    "thread_id": self.thread_id.to_string(),
+                    "intake": admission,
+                    "base_subject": base.subject_hash,
+                }),
+            )
+            .await;
+        if let Err(reason) = resumed {
+            self.not_verified(
+                NotVerifiedClass::Infrastructure,
+                &format!("interrupted issuance cannot resume: {reason}"),
+            )
+            .await;
+            return;
+        }
+        self.record_status(
+            "drafting",
+            "issuance resumed from the original intake",
+            /*resting*/ false,
+        )
+        .await;
+        let runtime = std::sync::Arc::clone(self);
+        self.spawn(async move { runtime.draft(text, base).await });
+    }
+
+    /// The admitted intake's text and its base workspace, as committed.
+    async fn original_intake(
+        &self,
+        admission: Digest,
+    ) -> Result<(String, codex_pro_contract_store::Subject), String> {
+        let journal = self.ledger.experiments().await.map_err(|e| e.to_string())?;
+        let intake = journal
+            .iter()
+            .find(|r| r.hash == admission && r.event.kind == ExperimentKind::Intake)
+            .ok_or("the admitted intake is missing")?;
+        let body = &intake.event.body;
+        let text = body["text"]
+            .as_str()
+            .ok_or("the admitted intake has no text")?
+            .to_string();
+        let base_hash: Digest =
+            serde_json::from_value(body["base_subject"].clone()).map_err(|e| e.to_string())?;
+        let capture_policy: Digest =
+            serde_json::from_value(body["capture_policy"].clone()).map_err(|e| e.to_string())?;
+        let binding = self
+            .ledger
+            .subject_binding(&base_hash)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("missing original workspace binding")?;
+        if binding.capture_policy != capture_policy {
+            return Err("original workspace capture policy differs".to_string());
+        }
+        let base =
+            load_subject(&self.store, &binding.manifest, &base_hash).map_err(|e| e.to_string())?;
+        Ok((text, base))
+    }
+
     pub(crate) async fn restore(&self) {
         self.state.lock().await.phase = Phase::RecoveryBlocked;
         if let Err(error) = self.restore_state().await {
@@ -77,14 +161,42 @@ impl ThreadRuntime {
             self.progress_ready().await?;
         }
         let Some(contract) = contract else {
-            if self.state.lock().await.admission.is_some()
-                && previous.as_ref().is_none_or(|s| s.contract_id.is_none())
+            let admitted = self.state.lock().await.admission.is_some();
+            // Not resting (it was drafting), or resting because its issuance was interrupted.
+            if admitted
+                && previous.as_ref().is_some_and(|s| {
+                    s.contract_id.is_none()
+                        && (!s.resting
+                            || s.class == NotVerifiedClass::ExecutionInterrupted.as_str())
+                })
             {
+                // The lane stopped between the admission and Issue (it was drafting): the task, its
+                // intake and its grant stand, and no Contract exists. Its issuance resumes from the
+                // original intake when the next turn starts; nothing runs before then.
+                self.state.lock().await.phase = Phase::Idle;
+                self.record_status("drafting", INTERRUPTED_ISSUANCE, /*resting*/ false)
+                    .await;
+                return Ok(());
+            }
+            if admitted && previous.as_ref().is_none_or(|s| s.contract_id.is_none()) {
                 self.state.lock().await.phase = Phase::Resting;
                 if previous.as_ref().is_none_or(|s| !s.resting) {
                     self.write_status("not_verified", "no_handoff", "admitted task restored without acceptance terms; no worker or grant replayed", true).await;
                 }
                 return Ok(());
+            }
+            // Idle admits the next turn as a new task. An admission commits its grant with its intake,
+            // so a grant without an intake was never this thread's interrupted admission: another
+            // owner's, or an older runtime's partial one. It is never replaced or renewed.
+            if previous
+                .as_ref()
+                .is_none_or(|s| s.contract_id.is_none() && s.phase == "idle")
+                && self.task_grant_exists().await?
+            {
+                return Err(
+                    "a task grant exists without its admitted intake; no grant replaced or renewed"
+                        .to_string(),
+                );
             }
             match previous {
                 None => {

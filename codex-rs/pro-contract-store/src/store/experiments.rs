@@ -157,6 +157,27 @@ impl Ledger {
         Ok(record)
     }
 
+    /// Appends `event` and creates the records `records` derives from it, in one transaction: all of
+    /// it is committed or none of it. A record that already exists rolls back the event too
+    /// (`LedgerError::RecordExists`). An admission written this way can be interrupted only before
+    /// or after it, never with its grant committed and its event missing.
+    pub async fn append_experiment_creating(
+        &self,
+        event: &ExperimentEvent,
+        records: impl FnOnce(&ExperimentRecord) -> Result<Vec<super::ledger::NewRecord>, LedgerError>,
+    ) -> Result<ExperimentRecord, LedgerError> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        let record = Self::append_experiment_in_transaction(&mut tx, event).await?;
+        let created = records(&record)?;
+        Self::create_records_in_transaction(&mut tx, &created).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok(record)
+    }
+
     pub(super) async fn append_experiment_in_transaction(
         connection: &mut sqlx::SqliteConnection,
         event: &ExperimentEvent,

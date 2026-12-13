@@ -135,14 +135,25 @@ impl ThreadRuntime {
             .record(KIND, &self.thread_id.to_string())
             .await
             .map_err(|e| e.to_string())?;
+        self.action_seconds_under(budget.as_ref(), deadline, maximum)
+    }
+
+    /// The action allocation under `budget`: the stored task grant, or during admission the grant
+    /// being admitted, which bounds the base capture before it is committed with the intake.
+    pub(super) fn action_seconds_under(
+        &self,
+        budget: Option<&Budget>,
+        deadline: Option<u64>,
+        maximum: u64,
+    ) -> Result<u64, String> {
         if budget.is_none()
             && (self.settings.succession.is_some() || self.settings.progress.is_some())
         {
             return Err("original task grant is unavailable".into());
         }
         let now = now_ms()?;
-        let task_deadline = budget.as_ref().and_then(|b| b.deadline_ms);
-        if task_deadline.is_some() && budget.as_ref().is_some_and(|b| now < b.started_ms) {
+        let task_deadline = budget.and_then(|b| b.deadline_ms);
+        if task_deadline.is_some() && budget.is_some_and(|b| now < b.started_ms) {
             return Err("host clock moved backwards".into());
         }
         let seconds = earliest(deadline, task_deadline).map_or(maximum, |end| {
@@ -166,7 +177,8 @@ impl ThreadRuntime {
         Ok(seconds)
     }
 
-    pub(super) async fn initialize_progress(&self) -> Result<(), String> {
+    /// Checks the progress capability against the grant being admitted, before anything is committed.
+    pub(super) fn validate_progress(&self, budget: Option<&Budget>) -> Result<(), String> {
         let Some(settings) = &self.settings.progress else {
             return Ok(());
         };
@@ -180,33 +192,44 @@ impl ThreadRuntime {
                     .into(),
             );
         }
-        self.action_seconds(None, settings.assessment_secs).await?;
-        let intake = self
-            .state
-            .lock()
-            .await
-            .admission
-            .ok_or("task intake unavailable")?;
+        self.action_seconds_under(budget, None, settings.assessment_secs)?;
+        Ok(())
+    }
+
+    /// The original progress grant of the intake `intake`, created with it in the admission's
+    /// transaction; none without the progress capability.
+    pub(super) fn progress_record(
+        &self,
+        intake: Digest,
+    ) -> Result<Option<codex_pro_contract_store::NewRecord>, codex_pro_contract_store::LedgerError>
+    {
+        let Some(settings) = &self.settings.progress else {
+            return Ok(None);
+        };
         let grant = Grant {
             binding: super::digest_of("progress_grant", &(intake, settings)),
             used: 0,
             pending: None,
             completed: Vec::new(),
         };
-        if !self
+        codex_pro_contract_store::NewRecord::new(PROGRESS, &self.thread_id.to_string(), &grant)
+            .map(Some)
+    }
+
+    /// Whether a task grant exists for this thread: the succession record or the progress grant.
+    pub(super) async fn task_grant_exists(&self) -> Result<bool, String> {
+        let key = self.thread_id.to_string();
+        let succession: Option<serde_json::Value> = self
             .ledger
-            .compare_exchange_record(
-                PROGRESS,
-                &self.thread_id.to_string(),
-                None::<&Grant>,
-                &grant,
-            )
+            .record(KIND, &key)
             .await
-            .map_err(|e| e.to_string())?
-        {
-            return Err("original progress grant already exists; no renewal".into());
-        }
-        Ok(())
+            .map_err(|e| e.to_string())?;
+        let progress: Option<serde_json::Value> = self
+            .ledger
+            .record(PROGRESS, &key)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(succession.is_some() || progress.is_some())
     }
 
     pub(super) async fn progress_grant(&self) -> Result<Grant, String> {

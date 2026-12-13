@@ -164,3 +164,70 @@ async fn a_forged_row_breaks_the_chain() {
         "{verdict:?}"
     );
 }
+
+#[tokio::test]
+async fn an_event_and_the_records_it_creates_commit_together_or_not_at_all() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = ledger(dir.path()).await;
+    let intake = event(
+        ExperimentKind::Intake,
+        json!({"thread_id": "t1", "text": "task"}),
+    );
+    let admitted = ledger
+        .append_experiment_creating(&intake, |record| {
+            Ok(vec![
+                crate::NewRecord::new("succession", "t1", &json!({"launches": 0}))?,
+                crate::NewRecord::new("progress_grant_v1", "t1", &json!({"binding": record.hash}))?,
+            ])
+        })
+        .await
+        .expect("admission");
+    assert_eq!(
+        ledger
+            .record::<serde_json::Value>("progress_grant_v1", "t1")
+            .await
+            .unwrap(),
+        Some(json!({"binding": admitted.hash}))
+    );
+
+    // A record that already exists belongs to someone else: the event and every record roll back.
+    let second = event(
+        ExperimentKind::Intake,
+        json!({"thread_id": "t2", "text": "task"}),
+    );
+    ledger
+        .put_record("progress_grant_v1", "t2", &json!({"owner": "another"}))
+        .await
+        .unwrap();
+    let refused = ledger
+        .append_experiment_creating(&second, |_| {
+            Ok(vec![
+                crate::NewRecord::new("succession", "t2", &json!({"launches": 0}))?,
+                crate::NewRecord::new("progress_grant_v1", "t2", &json!({"owner": "me"}))?,
+            ])
+        })
+        .await;
+    assert!(
+        matches!(&refused, Err(LedgerError::RecordExists { kind, key }) if kind == "progress_grant_v1" && key == "t2"),
+        "{refused:?}"
+    );
+    assert_eq!(ledger.experiments().await.unwrap().len(), 1);
+    assert_eq!(
+        ledger
+            .record::<serde_json::Value>("succession", "t2")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        ledger
+            .record::<serde_json::Value>("progress_grant_v1", "t2")
+            .await
+            .unwrap(),
+        Some(json!({"owner": "another"}))
+    );
+    ledger
+        .verify_experiment_chain()
+        .await
+        .expect("intact chain");
+}

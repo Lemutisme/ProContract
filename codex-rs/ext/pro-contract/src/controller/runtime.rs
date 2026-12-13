@@ -186,6 +186,12 @@ pub(crate) struct ThreadRuntime {
     state_changed: tokio::sync::watch::Sender<()>,
     tasks: std::sync::Mutex<tokio::task::JoinSet<()>>,
     publications: tokio::sync::Mutex<publication::Publications>,
+    /// Thread teardown has begun: what fails from here on was interrupted, not decided.
+    stopping: std::sync::atomic::AtomicBool,
+    /// Test-only: (reached, release) — intake stops right before its admission commits, the window
+    /// where a process can die inside an intake.
+    #[cfg(test)]
+    admission_pause: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// Where the lane keeps its durable state: the ledger and the content-addressed blobs.
@@ -236,6 +242,9 @@ impl ThreadRuntime {
             state_changed: tokio::sync::watch::channel(()).0,
             tasks: std::sync::Mutex::new(tokio::task::JoinSet::new()),
             publications: tokio::sync::Mutex::new(publication::Publications::default()),
+            stopping: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            admission_pause: std::sync::Mutex::new(None),
         }
     }
 
@@ -248,6 +257,8 @@ impl ThreadRuntime {
 
     /// Cancels and joins background work at thread teardown.
     pub(crate) async fn stop(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // Registration and task insertion share this fence. A lost waiter may
         // reattach, but thread teardown must not admit a new publication owner.
         self.publications.lock().await.closed = true;
@@ -370,22 +381,39 @@ impl ThreadRuntime {
     }
 
     async fn capture_workspace(&self) -> Result<Subject, String> {
+        self.capture_workspace_under(None).await
+    }
+
+    /// `admitting`: the task grant an admission is about to commit, which bounds the capture before
+    /// the stored grant exists. `None` reads the stored grant.
+    async fn capture_workspace_under(
+        &self,
+        admitting: Option<&super::succession_budget::Budget>,
+    ) -> Result<Subject, String> {
         let _capture = self.capture_gate.lock().await;
         let barrier = if self.profile.capture_provider.is_some() {
             Some(super::capture_barrier::CaptureBarrier::projection(&self.profile).await?)
         } else {
             None
         };
-        let result = self.capture_materialized_workspace().await;
+        let result = self.capture_materialized_workspace(admitting).await;
         if let Some(barrier) = barrier {
             barrier.resume().await?;
         }
         result
     }
 
-    async fn capture_materialized_workspace(&self) -> Result<Subject, String> {
+    async fn capture_materialized_workspace(
+        &self,
+        admitting: Option<&super::succession_budget::Budget>,
+    ) -> Result<Subject, String> {
         let projection = if let Some(provider) = &self.profile.capture_provider {
-            let seconds = self.action_seconds(None, provider.timeout_secs).await?;
+            let seconds = match admitting {
+                Some(budget) => {
+                    self.action_seconds_under(Some(budget), None, provider.timeout_secs)?
+                }
+                None => self.action_seconds(None, provider.timeout_secs).await?,
+            };
             super::capture_provider::materialize(
                 provider,
                 &self.profile.workspace_host_root,
@@ -429,15 +457,26 @@ impl ThreadRuntime {
         Ok(subject)
     }
 
-    /// Intake at the dispatch of the first human turn: freeze the base, then draft in the
-    /// background. Contributes nothing to the executor's context.
+    /// Intake at the dispatch of the first human turn: freeze the base, then admit the task, then
+    /// draft in the background. Contributes nothing to the executor's context.
+    ///
+    /// The admission is one transaction: the intake event with the original task grant (and the
+    /// progress grant) it authorizes. An interruption leaves either all of it or none of it, so a
+    /// retry finds an admitted task to continue or a thread with nothing to reconcile, never a grant
+    /// without its intake. An admitted task whose Contract was never issued resumes its issuance
+    /// here instead, from its original intake: the new turn's text is not a second intake.
     pub(crate) async fn intake(self: &Arc<Self>, text: String) {
-        {
+        let admitted = {
             let mut state = self.state.lock().await;
             if state.phase != Phase::Idle {
                 return;
             }
             state.phase = Phase::Drafting;
+            state.admission
+        };
+        if let Some(admission) = admitted {
+            self.resume_issuance(admission).await;
+            return;
         }
         // Progress needs durable task identity/accounting, not permission to replace
         // executors or a finite lifetime. Preserve legacy same-thread repair when
@@ -451,27 +490,26 @@ impl ThreadRuntime {
                     total_secs: None,
                 })
         });
-        if let Some(grant) = task_grant {
-            let budget = super::succession_budget::now_ms()
-                .and_then(|now| super::succession_budget::Budget::new(grant, now));
-            let admitted = match budget {
-                Ok(budget) => {
-                    budget
-                        .replace(
-                            &self.ledger,
-                            &self.thread_id.to_string(),
-                            /*previous*/ None,
-                        )
-                        .await
-                }
-                Err(reason) => Err(reason),
-            };
-            if let Err(reason) = admitted {
+        // The grant starts at intake, as the capture it bounds does; it is committed with the intake.
+        let budget = match task_grant
+            .map(|grant| {
+                super::succession_budget::now_ms()
+                    .and_then(|now| super::succession_budget::Budget::new(grant, now))
+            })
+            .transpose()
+        {
+            Ok(budget) => budget,
+            Err(reason) => {
                 self.rest("abstained", &reason).await;
                 return;
             }
+        };
+        if let Err(reason) = self.validate_progress(budget.as_ref()) {
+            self.not_verified(NotVerifiedClass::Infrastructure, &reason)
+                .await;
+            return;
         }
-        let base = match self.capture_workspace().await {
+        let base = match self.capture_workspace_under(budget.as_ref()).await {
             Ok(base) => base,
             Err(error) => {
                 self.rest("abstained", &format!("base capture failed: {error}"))
@@ -479,35 +517,67 @@ impl ThreadRuntime {
                 return;
             }
         };
+        let thread = self.thread_id.to_string();
+        let event = ExperimentEvent {
+            kind: ExperimentKind::Intake,
+            identities: self.identities(/*check_pipeline*/ None),
+            body: json!({
+                "thread_id": thread,
+                "text": text,
+                "base_subject": base.subject_hash,
+                "capture_policy": digest_of("capture_policy", &self.capture_policy),
+                "progress": self.settings.progress,
+                "capture_provider": self.profile.capture_provider,
+            }),
+        };
+        #[cfg(test)]
+        {
+            let pause = self
+                .admission_pause
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some((reached, release)) = pause {
+                reached.notify_one();
+                release.notified().await;
+            }
+        }
         let admitted = self
-            .append_event(
-                ExperimentKind::Intake,
-                /*check_pipeline*/ None,
-                json!({
-                    "thread_id": self.thread_id.to_string(),
-                    "text": text,
-                    "base_subject": base.subject_hash,
-                    "capture_policy": digest_of("capture_policy", &self.capture_policy),
-                    "progress": self.settings.progress,
-                    "capture_provider": self.profile.capture_provider,
-                }),
-            )
+            .ledger
+            .append_experiment_creating(&event, |intake| {
+                let mut grants = Vec::new();
+                if let Some(budget) = &budget {
+                    grants.push(codex_pro_contract_store::NewRecord::new(
+                        super::succession_budget::KIND,
+                        &thread,
+                        budget,
+                    )?);
+                }
+                grants.extend(self.progress_record(intake.hash)?);
+                Ok(grants)
+            })
             .await;
         match admitted {
-            Ok(receipt) => self.state.lock().await.admission = Some(receipt),
-            Err(reason) => {
-                self.not_verified(
-                    NotVerifiedClass::Infrastructure,
-                    &format!("task intake was not committed: {reason}"),
+            Ok(intake) => self.state.lock().await.admission = Some(intake.hash),
+            Err(crate::LedgerError::RecordExists { kind, .. }) => {
+                // Another owner's grant, or one this thread holds without its intake: never replaced.
+                self.rest(
+                    "abstained",
+                    &format!(
+                        "a task grant ({kind}) for this thread already exists; no duplicate admission or executor started"
+                    ),
                 )
                 .await;
                 return;
             }
-        }
-        if let Err(reason) = self.initialize_progress().await {
-            self.not_verified(NotVerifiedClass::Infrastructure, &reason)
+            Err(error) => {
+                self.not_verified(
+                    NotVerifiedClass::Infrastructure,
+                    &format!("task intake was not committed: {error}"),
+                )
                 .await;
-            return;
+                return;
+            }
         }
         self.arm_deadline().await;
         self.record_status("drafting", "", /*resting*/ false).await;
@@ -588,12 +658,25 @@ impl ThreadRuntime {
         );
         let message = match message {
             Ok(message) => message,
+            Err(error) if self.interrupted(&error) => {
+                self.issuance_interrupted(&format!("drafter: {error}"))
+                    .await;
+                return;
+            }
             Err(error) => {
                 self.rest("abstained", &format!("drafter failed: {error}"))
                     .await;
                 return;
             }
         };
+        if let Err(failure) = &sealed
+            && self.interrupted(&failure.source)
+        {
+            // An interrupted prober is not a failed preparation: never issue terms that record one.
+            self.issuance_interrupted(&format!("prober: {failure}"))
+                .await;
+            return;
+        }
         self.record_event(
             ExperimentKind::Draft,
             /*check_pipeline*/ None,
@@ -880,6 +963,32 @@ impl ThreadRuntime {
             .await
     }
 
+    /// Whether a worker failed because this process is stopping (its turn aborted or interrupted, or
+    /// any failure once teardown began), rather than producing an outcome.
+    fn interrupted(&self, error: &crate::WorkerError) -> bool {
+        matches!(
+            error,
+            crate::WorkerError::Aborted | crate::WorkerError::Interrupted(_)
+        ) || self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The issuance stopped before Issue without deciding anything: the task stays admitted, no
+    /// Contract exists, and the next turn resumes the issuance from the original intake. The rest
+    /// is `not_verified / execution_interrupted`, which recovery reads as an interrupted issuance.
+    async fn issuance_interrupted(&self, reason: &str) {
+        self.write_status(
+            "not_verified",
+            NotVerifiedClass::ExecutionInterrupted.as_str(),
+            &format!("{} ({reason})", recovery::INTERRUPTED_ISSUANCE),
+            /*resting*/ true,
+        )
+        .await;
+        let mut state = self.state.lock().await;
+        if state.phase == Phase::Drafting {
+            state.phase = Phase::Idle;
+        }
+    }
+
     async fn issue(self: Arc<Self>, terms: Terms, policy: EvidencePolicy, base: Base) {
         // Issue freezes the obligation and its actual evidential limits. It does not assert
         // that preparation succeeded; an explicit preparation failure can never grant Support.
@@ -904,39 +1013,30 @@ impl ThreadRuntime {
                 bindings,
             },
         };
+        // The Contract and the terms it binds are committed together: recovery never finds a
+        // Contract whose issued terms are missing.
+        let issued = ExperimentEvent {
+            kind: ExperimentKind::Issue,
+            identities: self.identities(/*check_pipeline*/ None),
+            body: json!({
+                "contract_id": contract_id.0,
+                "terms": terms,
+                "evidence_policy": policy,
+                "capture_policy": digest_of("capture_policy", &self.capture_policy),
+            }),
+        };
         let contract = match self
             .ledger
-            .apply(&command, &format!("issue:{}", contract_id.0))
+            .apply_with_experiment(&command, &format!("issue:{}", contract_id.0), &issued)
             .await
         {
-            Ok(contract) => contract,
+            Ok((contract, _)) => contract,
             Err(error) => {
                 self.rest("abstained", &format!("issue failed: {error}"))
                     .await;
                 return;
             }
         };
-        let committed = self
-            .append_event(
-                ExperimentKind::Issue,
-                /*check_pipeline*/ None,
-                json!({
-                    "contract_id": contract_id.0,
-                    "terms": terms,
-                    "evidence_policy": policy,
-                    "capture_policy": digest_of("capture_policy", &self.capture_policy),
-                }),
-            )
-            .await;
-        if let Err(reason) = committed {
-            self.state.lock().await.recovered_contract_id = Some(contract_id);
-            self.not_verified(
-                NotVerifiedClass::Infrastructure,
-                &format!("issued terms were not committed: {reason}"),
-            )
-            .await;
-            return;
-        }
         let brief = brief_text(&contract_id.0, contract.revision, &terms, &policy);
         let last_idle = {
             let mut state = self.state.lock().await;

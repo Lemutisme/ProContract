@@ -72,6 +72,31 @@ pub enum LedgerError {
     Corrupt(String),
     #[error("experiment event is invalid: {0}")]
     InvalidEvent(String),
+    #[error("record {kind}/{key} already exists")]
+    RecordExists { kind: String, key: String },
+}
+
+/// A host record that an atomic write creates. It must not exist yet: an existing record of the same
+/// kind and key belongs to another owner or an earlier admission, and is never overwritten.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewRecord {
+    pub kind: String,
+    pub key: String,
+    pub json: String,
+}
+
+impl NewRecord {
+    pub fn new<T: Serialize + ?Sized>(
+        kind: &str,
+        key: &str,
+        value: &T,
+    ) -> Result<Self, LedgerError> {
+        Ok(Self {
+            kind: kind.to_string(),
+            key: key.to_string(),
+            json: encode(value)?,
+        })
+    }
 }
 
 /// One accepted command in the hash-chained event log.
@@ -139,6 +164,59 @@ impl Ledger {
             Self::apply_in_transaction(&mut tx, command, idempotency_key, &command_hash).await?;
         tx.commit().await.map_err(storage)?;
         Ok(next)
+    }
+
+    /// Applies one command and appends the journal event that records it, in one transaction: the
+    /// command is never committed without its event, nor the event without the command. An identical
+    /// retry under the same key returns the committed state and appends nothing (`None`).
+    pub async fn apply_with_experiment(
+        &self,
+        command: &AuthenticatedCommand,
+        idempotency_key: &str,
+        event: &super::experiments::ExperimentEvent,
+    ) -> Result<(Contract, Option<super::experiments::ExperimentRecord>), LedgerError> {
+        let command_hash = digest_of("command", command).to_string();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(storage)?;
+        if let Some(committed) =
+            Self::committed_result(&mut tx, idempotency_key, &command_hash).await?
+        {
+            return Ok((committed, None));
+        }
+        let next =
+            Self::apply_in_transaction(&mut tx, command, idempotency_key, &command_hash).await?;
+        let record = Self::append_experiment_in_transaction(&mut tx, event).await?;
+        tx.commit().await.map_err(storage)?;
+        Ok((next, Some(record)))
+    }
+
+    /// Creates records that must not exist yet, inside an open transaction. The first existing one
+    /// fails the call; the caller's transaction then rolls back everything it wrote.
+    pub(super) async fn create_records_in_transaction(
+        connection: &mut sqlx::SqliteConnection,
+        records: &[NewRecord],
+    ) -> Result<(), LedgerError> {
+        for record in records {
+            let created = sqlx::query(
+                "INSERT INTO records (kind, key, json) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            )
+            .bind(&record.kind)
+            .bind(&record.key)
+            .bind(&record.json)
+            .execute(&mut *connection)
+            .await
+            .map_err(storage)?;
+            if created.rows_affected() != 1 {
+                return Err(LedgerError::RecordExists {
+                    kind: record.kind.clone(),
+                    key: record.key.clone(),
+                });
+            }
+        }
+        Ok(())
     }
 
     pub(super) async fn committed_result(

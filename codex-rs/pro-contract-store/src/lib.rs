@@ -35,6 +35,7 @@ pub use store::ledger::EventRecord;
 pub use store::ledger::LEDGER_FILE;
 pub use store::ledger::Ledger;
 pub use store::ledger::LedgerError;
+pub use store::ledger::NewRecord;
 pub use store::ledger::SubjectBinding;
 pub use terms::CapturePolicy;
 pub use terms::ContextKind;

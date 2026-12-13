@@ -345,3 +345,50 @@ async fn rebinding_with_another_capture_policy_keeps_the_first_binding() {
         Some(binding)
     );
 }
+
+#[tokio::test]
+async fn a_command_and_its_journal_event_commit_together_or_not_at_all() {
+    use crate::ExperimentEvent;
+    use crate::ExperimentKind;
+    use crate::Identities;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ledger = open(dir.path()).await;
+    // An invalid event (a label without its evaluator epoch) rolls the command back with it.
+    let invalid = ExperimentEvent {
+        kind: ExperimentKind::Label,
+        identities: Identities::default(),
+        body: serde_json::json!({"contract_id": "c-1"}),
+    };
+    assert!(matches!(
+        ledger
+            .apply_with_experiment(&issue(), "issue:c-1", &invalid)
+            .await,
+        Err(LedgerError::InvalidEvent(_))
+    ));
+    assert_eq!(ledger.contract(&id()).await.unwrap(), None);
+    assert!(ledger.events().await.unwrap().is_empty());
+    assert!(ledger.experiments().await.unwrap().is_empty());
+
+    let issued = ExperimentEvent {
+        kind: ExperimentKind::Issue,
+        identities: Identities::default(),
+        body: serde_json::json!({"contract_id": "c-1", "terms": "t"}),
+    };
+    let (contract, record) = ledger
+        .apply_with_experiment(&issue(), "issue:c-1", &issued)
+        .await
+        .expect("issue");
+    assert!(record.is_some());
+    assert_eq!(
+        ledger.contract(&id()).await.unwrap(),
+        Some(contract.clone())
+    );
+    // An identical retry returns the committed Contract and journals nothing more.
+    let (again, none) = ledger
+        .apply_with_experiment(&issue(), "issue:c-1", &issued)
+        .await
+        .expect("retry");
+    assert_eq!((again, none), (contract, None));
+    assert_eq!(ledger.events().await.unwrap().len(), 1);
+    assert_eq!(ledger.experiments().await.unwrap().len(), 1);
+}
