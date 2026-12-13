@@ -28,6 +28,20 @@ procodex_headless.py version
   thread that then cannot be resumed fails the run. Only when none of these exists, which shows that nothing was
   issued, does the task start again in a new thread (Codex keeps no thread before its first turn). So neither a
   failed start nor a lost confirmation ever issues a second Contract for one key.
+- A continued task whose first turn reached Codex but which the lane never admitted (the process died before the
+  lane committed its intake) gets its original intake again as the next turn, not PROMPT: the lane takes that turn's
+  text as the task's intake. The intake is checked against the SHA-256 recorded when it was first sent; a different
+  one (another task prompt or config) fails the run as a state error. A task that starts again in a new thread is held
+  to the same check before anything about it changes: once a task recorded its intake, or the intention to send one,
+  it never takes another intake, and a missing digest is a state error too.
+- A run first makes itself the session's only owner. A second driver of the same `state_dir` fails at once. The
+  app-server of an earlier run whose driver died ends on its own once it sees its closed stdin; the run waits for it to
+  exit (`previous_server_exit_seconds`, 60 by default), never signals it and never touches its thread locks. If it is
+  still running then, or Codex reports that another app-server still holds the thread, the run starts nothing, writes
+  no snapshot and fails as `busy:` (a failure to retry, not a state error). An app-server counts as exited only when
+  that is known: it has no `/proc` entry, it is a zombie, or its pid now names another process. One whose identity
+  cannot be read is still an owner (`busy:`, its record kept), an incomplete record is a state error and is kept, and
+  a new app-server whose identity cannot be recorded is stopped before it is used.
 - `version` prints the runtime identity, read from the installed files: the package's build record, the install
   record, the driver's own digest, the protocol and the checkpoint format.
 
@@ -49,6 +63,7 @@ A JSON object; unknown keys and wrong types are refused.
 | `task` | The task grant: `check` (a command run over each frozen candidate), `check_timeout_seconds`, `successor_sessions`, `task_seconds`, `repair_attempts`, `worker_deadline_seconds`. Written into the lane's settings when the session is created and kept for every later task of the session. |
 | `shell_environment_exclude` | Variables the executor's commands never see. |
 | `max_refused_deliveries` | How many refused deliveries one task may have before the run ends with the refusal. |
+| `previous_server_exit_seconds` | How long a run waits for the app-server an earlier run left behind to exit (60). |
 
 ## Execution without Docker
 
@@ -168,6 +183,19 @@ leaves none either. When CODEX_HOME is missing, `resume` imports the
 snapshot. It first checks the archive's digest (`--expect-snapshot`), every file hash, the format, the protocol and the
 source commit, and refuses on any difference. A refused snapshot is never replaced by a new session.
 
+The lane admits a task in one transaction: its intake together with the task grant it authorizes. A process that
+dies during the intake leaves all of it or none of it, so a retry continues an admitted task or admits it then; a
+grant without its intake is never this thread's and blocks recovery. A Contract and its issued terms are committed
+together as well. A task admitted but stopped before its Contract was issued (the lane was drafting it) resumes the
+issuance when the next turn starts, drafting again from the original intake and base under the original grant; the
+journal records each resumption. A drafter or prober whose worker turn was aborted, or that fails once the lane is
+stopping, interrupted the issuance rather than deciding anything: the lane rests `not_verified / execution_interrupted`
+with no Contract, which the driver ends as a failure to retry (never a withheld delivery), and the next session
+resumes the issuance. Issue is applied once, so a task never has a second Contract.
+
+The driver records the live app-server's process identity in `state_dir/app-server.json`, beside `driver.json` and
+never in a snapshot, and removes it once that app-server has exited.
+
 A task's grant stays the one it was admitted with: the lane keeps its budget, deadline and repair counts in its
 ledger. A host that restarts the driver in a new process or on a new machine does not renew them. `task_seconds` is
 wall-clock time from intake, so time the host spends with the task suspended counts against it.
@@ -175,6 +203,8 @@ wall-clock time from intake, so time the host spends with the task suspended cou
 ## Tests
 
 `scripts/test_procodex_headless.py` covers the driver's own mechanics without a native binary: the strict config,
-snapshot integrity, compatibility and invalidation, task keys and first turns without a confirmation, usage counted
+snapshot integrity, compatibility and invalidation, task keys and first turns without a confirmation, the session's
+one owner (another driver, an earlier run's app-server waited for and never signalled), an unadmitted intake sent
+again only as it was first sent, usage counted
 once across processes, the submit gate and the requests it refuses, which rests are deliverable, the forwarded copy,
 the intake's delivery protocol and the check runner's argument checks. The native lane under the driver is covered by its host's integration tests against a built package.

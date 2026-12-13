@@ -53,6 +53,15 @@ all, never an older one. A host that recreates the machine restores that one fil
 imports it only after checking its digest, every file hash, the checkpoint format and the
 runtime identity, and refuses otherwise. Model credentials, the MCP address and tokens are
 written again by every run and never kept in the snapshot.
+
+One owner. A run first holds the session alone: another driver of the same `state_dir` fails at
+once, and the app-server of an earlier run whose driver died (it ends once it sees its closed
+stdin) is waited for until it exits, for a bounded time, never signalled; its thread locks are
+never touched. Until then the run starts nothing and writes nothing, and if the bound runs out
+it fails `busy`, a failure a host retries, not a state error. An owner whose identity cannot be
+read is never taken for one that has exited. A task that recorded its intake keeps it: a
+continued task the lane never admitted, or one started again in a new thread, gets exactly that
+intake, checked against the digest recorded before it was first sent.
 """
 
 from __future__ import annotations
@@ -72,6 +81,7 @@ import pwd
 import queue
 import re
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -107,6 +117,13 @@ USAGE_POLL_SECONDS = 5.0
 LANE_SILENT_SECONDS = 600.0
 SHUTDOWN_TURN_SECONDS = 3.0
 SHUTDOWN_SERVER_SECONDS = 6.0
+# A session has one app-server at a time. Its identity is kept beside driver.json, never in a snapshot: a run whose
+# driver died leaves an app-server that ends once its closed stdin is seen, and the next run waits this long for it.
+SERVER_RECORD = "app-server.json"
+DRIVER_LOCK = "driver.lock"
+PREVIOUS_SERVER_SECONDS = 60
+# Codex's answer when another app-server still holds a thread's writer lock.
+ACTIVE_WRITER = re.compile(r"active writer", re.IGNORECASE)
 USAGE_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 PR_SET_PDEATHSIG = 1
 PR_SET_NO_NEW_PRIVS = 38
@@ -125,11 +142,22 @@ class StateError(RuntimeError):
     """The session's state is missing, damaged or from an incompatible runtime: never replaced silently."""
 
 
+class IdentityUnknown(RuntimeError):
+    """A process's identity cannot be established now (its /proc entry or the host's boot id cannot be read, or reads
+    malformed). The process may still be running, so it is never taken for one that has exited."""
+
+
+class Busy(RuntimeError):
+    """Another process still owns the session's state (another driver, or the app-server of a run whose driver died):
+    this run starts nothing and changes nothing, and a later run may find it free. Not a state error."""
+
+
 # --- configuration -------------------------------------------------------------------------
 
 CONFIG_KEYS = {
     "protocol": int, "state_dir": str, "workspace": str, "model": dict, "system_prompt": str, "mcp": dict,
     "executor": dict, "task": dict, "shell_environment_exclude": list, "max_refused_deliveries": int,
+    "previous_server_exit_seconds": int,
 }
 MODEL_KEYS = {"name": str, "reasoning_effort": (str, type(None)), "base_url": str, "api_key_env": str}
 MCP_KEYS = {"url": str, "bearer_token_env": str, "tool_timeout_seconds": int, "submit_tools": list,
@@ -181,6 +209,8 @@ def load_config(path: Path) -> dict:
         raise ConfigError("task.successor_sessions must not be negative")
     if task.get("task_seconds") is not None and task["task_seconds"] < 1:
         raise ConfigError("task.task_seconds must be positive")
+    if config.get("previous_server_exit_seconds", PREVIOUS_SERVER_SECONDS) < 1:
+        raise ConfigError("previous_server_exit_seconds must be positive")
     for path_key in ("state_dir", "workspace"):
         if not Path(config[path_key]).is_absolute():
             raise ConfigError(f"{path_key} must be absolute")
@@ -290,6 +320,89 @@ def toml(document: dict, prefix: tuple = ()) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --- one owner of a session ----------------------------------------------------------------
+
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+
+
+def process_identity(pid: int) -> dict | None:
+    """A running process by its pid, start time and the host's boot. None only once it is known to have exited: it has
+    no /proc entry, or it is a zombie, which has closed its files and with them its locks. IdentityUnknown when that
+    cannot be established; a process whose identity is unknown may still be running. The start time tells a recorded
+    process from a later one with its pid."""
+    try:
+        stat_line = Path(f"/proc/{pid}/stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    except OSError as error:
+        raise IdentityUnknown(f"/proc/{pid}/stat cannot be read: {error}") from error
+    try:
+        fields = stat_line[stat_line.rindex(")") + 2:].split()
+        state, start = fields[0], fields[19]
+    except (ValueError, IndexError) as error:
+        raise IdentityUnknown(f"/proc/{pid}/stat is malformed") from error
+    if state in ("Z", "X"):
+        return None
+    try:
+        boot = BOOT_ID.read_text().strip()
+    except OSError as error:
+        raise IdentityUnknown(f"the host's boot id cannot be read: {error}") from error
+    if not start.isdigit() or not boot:
+        raise IdentityUnknown(f"process {pid} has no usable start time or boot id")
+    return {"pid": pid, "start": start, "boot": boot}
+
+
+def recorded_identity(value) -> dict:
+    """A recorded app-server identity, complete: pid, start time and boot id, and nothing else. Anything less names no
+    process for certain; the record is kept, and nothing is taken over on its account."""
+    if (isinstance(value, dict) and set(value) == {"pid", "start", "boot"} and type(value["pid"]) is int
+            and value["pid"] > 0 and isinstance(value["start"], str) and value["start"].isdigit()
+            and isinstance(value["boot"], str) and value["boot"]):
+        return value
+    raise StateError(f"{SERVER_RECORD} is not a complete process identity; it is kept, and no app-server is started")
+
+
+def has_exited(identity: dict) -> bool:
+    """Whether the process `identity` names is known to have exited: gone, or its pid now names another process. An
+    identity that cannot be read is not an exit."""
+    try:
+        return process_identity(identity["pid"]) != identity
+    except IdentityUnknown:
+        return False
+
+
+def wait_for_exit(identity: dict, seconds: float) -> bool:
+    """Whether the process `identity` names is known to have exited, waiting at most `seconds`: woken by its exit
+    through a pidfd, or, where the kernel has none, by its /proc entry. It is never signalled."""
+    deadline = time.monotonic() + seconds
+    try:
+        descriptor = os.pidfd_open(identity["pid"])
+    except ProcessLookupError:
+        return True
+    except (AttributeError, OSError):
+        descriptor = None
+    try:
+        # the pidfd names whatever had the pid when it was opened: the recorded process only if it matches then
+        if has_exited(identity):
+            return True
+        if descriptor is not None:
+            poller = select.poll()
+            poller.register(descriptor, select.POLLIN)
+            while (remaining := deadline - time.monotonic()) > 0:
+                if poller.poll(int(remaining * 1000) + 1):
+                    if has_exited(identity):
+                        return True
+                    break   # not confirmed: the /proc entry decides, until the deadline
+        while time.monotonic() < deadline:
+            time.sleep(0.05)
+            if has_exited(identity):
+                return True
+        return False
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+
+
 # --- the session state ---------------------------------------------------------------------
 
 class Session:
@@ -305,10 +418,57 @@ class Session:
         self.snapshot_path = self.dir / "snapshot.tar.gz"
         self.meta: dict = {}
         self.live = False   # this run uses the live state: only then does its exit write a snapshot
+        self.lock_file = None
 
     @property
     def task(self) -> dict:
         return self.meta["tasks"][-1]
+
+    # --- its owner
+
+    def acquire(self, previous_server_seconds: float, emit: Emitter) -> None:
+        """Make this run the session's only owner before anything reads or writes its state: no other driver holds
+        it, and the app-server of an earlier run whose driver died (it ends once it sees its closed stdin) has
+        exited. That app-server is waited for at most `previous_server_seconds`, never signalled, and its thread
+        locks are never touched: still running then, the run is Busy and starts nothing."""
+        self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.lock_file = open(self.dir / DRIVER_LOCK, "a")   # not inherited: the app-server never holds it
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise Busy("another driver holds this session") from error
+        path = self.dir / SERVER_RECORD
+        try:
+            recorded = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as error:
+            raise StateError(f"{SERVER_RECORD} cannot be read: {error}") from error
+        recorded = recorded_identity(recorded)
+        try:
+            current = process_identity(recorded["pid"])
+        except IdentityUnknown as error:
+            raise Busy(f"the session's previous app-server (pid {recorded['pid']}) cannot be identified now ({error}); "
+                       "its record is kept and no second app-server was started") from error
+        if current == recorded:
+            emit("notice", message=f"the session's previous app-server (pid {recorded['pid']}) is still running; "
+                                   f"waiting up to {previous_server_seconds} s for it to exit")
+            if not wait_for_exit(recorded, previous_server_seconds):
+                raise Busy(f"the session's previous app-server (pid {recorded['pid']}) was not seen to exit in "
+                           f"{previous_server_seconds} s; no second app-server was started")
+        # it exited, or its pid now names another process
+        path.unlink(missing_ok=True)
+
+    def record_server(self, pid: int) -> None:
+        """Records the app-server this run started, or raises: an app-server whose identity is not recorded could
+        outlive this run unseen by the next."""
+        identity = process_identity(pid)
+        if identity is None:
+            raise IdentityUnknown(f"the app-server (pid {pid}) exited before its identity was recorded")
+        atomic_write(self.dir / SERVER_RECORD, json.dumps(identity))
+
+    def forget_server(self) -> None:
+        (self.dir / SERVER_RECORD).unlink(missing_ok=True)
 
     def save(self) -> None:
         atomic_write(self.meta_path, json.dumps(self.meta, indent=1, sort_keys=True))
@@ -1345,11 +1505,24 @@ class Run:
         codex = runtime_root() / "package" / "bin" / "codex"
         argv = [str(codex), "--disable", "hooks", "--disable", "multi_agent_v2", "-c", "agents.enabled=false",
                 "--enable", "pro_contract", "app-server"]
-        self.server = AppServer(argv, environment, Path(self.config["workspace"]))
+        self.start_server(argv, environment, Path(self.config["workspace"]))
         self.server.request("initialize", {"clientInfo": {"name": "procodex-headless", "title": None,
                                                           "version": str(PROTOCOL)},
                                            "capabilities": {"experimentalApi": True}}, self.handle)
         self.server.notify("initialized")
+
+    def start_server(self, argv: list[str], environment: dict, cwd: Path) -> None:
+        """Starts the app-server and records its identity before it is used: a run that dies from then on leaves the
+        next run a process to wait for. One whose identity cannot be recorded is stopped at once, unused (it is this
+        run's own child), and the run fails."""
+        self.server = AppServer(argv, environment, cwd)
+        try:
+            self.session.record_server(self.server.process.pid)
+        except (IdentityUnknown, OSError) as error:
+            server, self.server = self.server, None
+            server.stop(SHUTDOWN_SERVER_SECONDS)
+            raise RuntimeError(f"the app-server's identity could not be recorded ({error}); it was stopped unused") \
+                from error
 
     def thread_params(self) -> dict:
         model = self.config["model"]
@@ -1385,6 +1558,9 @@ class Run:
             try:
                 self.server.request("thread/resume", params, self.handle)
             except (RuntimeError, TimeoutError) as error:
+                if ACTIVE_WRITER.search(str(error)):
+                    # another app-server holds the thread: nothing here is damaged, and nothing takes it over
+                    raise Busy(f"thread {self.thread_id} is held by another app-server: {error}") from error
                 raise StateError(f"thread {self.thread_id} cannot be resumed: {error}") from error
             delivery = self.session.task.get("delivery")
             if delivery and delivery.get("state") in ("forwarding", "pending"):
@@ -1441,6 +1617,49 @@ class Run:
     def rested(self) -> bool:
         return (not self.turn_active and self.turns_completed > 0 and bool(self.status)
                 and bool(self.status.get("resting")))
+
+    def ended_without_contract(self) -> dict | None:
+        """The run's outcome when the lane rests before any delivery can be decided: it abstained, or its issuance
+        stopped before Issue without deciding anything (`execution_interrupted`, no Contract). The task stays admitted
+        and the next session resumes that issuance, so it is a failure to retry, never a withheld delivery."""
+        if self.status.get("phase") == "abstained":
+            return {"reason": "abstained", "failure": f"ProContract abstained: {self.status.get('detail')}"}
+        if self.status.get("contract_id") is None and self.status.get("class") == "execution_interrupted":
+            return {"reason": "error", "failure": f"ProContract's issuance was interrupted: {self.status.get('detail')}"}
+        return None
+
+    def continuation(self, prompt: str, task_prompt: str | None, key: str) -> str:
+        """The next turn of a continued task: `prompt`, once the lane admitted the task's intake. A first turn that
+        reached Codex but ended before the lane committed its admission (the process died inside it) left the task
+        unadmitted, and the lane takes the next turn's text as its intake: that turn is the task's original intake
+        again, checked against the digest recorded when it was first sent, never the continuation prompt."""
+        if self.session.ledger_rows("SELECT 1 FROM experiment_events WHERE kind = 'intake' "
+                                    "AND json_extract(event_json, '$.body.thread_id') = ? LIMIT 1", (self.thread_id,)):
+            return prompt
+        if task_prompt is None:
+            raise StateError(f"ProContract never admitted task {key!r}, and there is no task prompt to admit it with")
+        # its first turn was sent, so the digest of that intake was recorded: required
+        text = self.recorded_intake(task_prompt, key, required=True)
+        self.emit("notice", message=f"ProContract never admitted task {key!r}; its original intake is sent again")
+        return text
+
+    def recorded_intake(self, task_prompt: str, key: str, required: bool) -> str:
+        """The current task's intake built from `task_prompt`, which must be the intake the task recorded when it first
+        meant to send one: its SHA-256 is recorded with the mark, before the turn is requested. A different intake, or a
+        sent one whose digest is missing (`required`, or a mark without a digest), is a state error raised before
+        anything about the task changes; the task is never given another intake. A task that never recorded either
+        takes this intake as its first."""
+        text = self.intake(task_prompt)
+        task = self.session.task
+        recorded = task.get("intake_sha256")
+        if recorded is None:
+            if required or task.get("intake_sent"):
+                raise StateError(f"task {key!r} sent an intake whose digest was not recorded; it is not replaced")
+            return text
+        if recorded != hashlib.sha256(text.encode()).hexdigest():
+            raise StateError(f"task {key!r} was started with another intake (SHA-256 {recorded[:12]}…); it is not "
+                             "replaced, and nothing was requested")
+        return text
 
     # --- deliveries
 
@@ -1620,6 +1839,9 @@ class Run:
 
     def drive(self, prompt: str, task_prompt: str | None, key: str) -> dict:
         action = self.session.task_action(key, can_create=task_prompt is not None)
+        # a recorded task restarts only with the intake it was started with, checked before its thread or record change
+        text = (self.recorded_intake(task_prompt, key, required=False) if action == "restart"
+                else self.intake(task_prompt) if action == "create" else None)
         self.open_thread(action, key)
         self.emit("session", protocol=PROTOCOL, session_id=self.session.meta["session_id"], run=self.session.run_id,
                   task={"index": self.session.task["index"], "key": key, "thread_id": self.thread_id,
@@ -1632,12 +1854,14 @@ class Run:
             self.emit("notice", message=f"task {key!r} started before its confirmation was lost "
                                         f"({self.session.task['intake_recovered']}); it continues")
         if action == "continue":
-            self.start_turn(prompt)
+            self.start_turn(self.continuation(prompt, task_prompt, key))
         else:
-            # marked before it is requested: a retry that finds the mark checks whether the turn took effect
+            # marked before it is requested: a retry that finds the mark checks whether the turn took effect, and
+            # one that must present the intake again checks it is this one
             self.session.task["intake_sent"] = time.time()
+            self.session.task["intake_sha256"] = hashlib.sha256(text.encode()).hexdigest()
             self.session.save()
-            self.start_turn(self.intake(task_prompt))
+            self.start_turn(text)
             # the intake turn started: from now on the task is resumed, never started again
             self.session.task["intake"] = time.time()
             self.session.save()
@@ -1664,8 +1888,9 @@ class Run:
                 return {"reason": "error", "failure": "ProContract wrote no status after the executor's handoff"}
             if not self.rested():
                 continue
-            if self.status.get("phase") == "abstained":
-                return {"reason": "abstained", "failure": f"ProContract abstained: {self.status.get('detail')}"}
+            ended = self.ended_without_contract()
+            if ended:
+                return ended
             delivery = self.session.task.get("delivery")
             if delivery and delivery.get("state") == "requested":
                 problem = self.deliverable(delivery)
@@ -1744,6 +1969,8 @@ class Run:
         if self.server:
             self.interrupt()
             stopped = self.server.stop(SHUTDOWN_SERVER_SECONDS)
+            if self.server.process.poll() is not None:
+                self.session.forget_server()
         if self.executor_user and os.geteuid() == 0:
             stop_user(*self.executor_user)
         if self.check_user and os.geteuid() == 0:
@@ -1770,6 +1997,7 @@ def command_session(args, emit: Emitter) -> int:
         task_prompt = (prompt if args.command == "run" else
                        Path(args.task_prompt_file).read_text(encoding="utf-8") if args.task_prompt_file else None)
         session = Session(config, runtime_identity())
+        session.acquire(config.get("previous_server_exit_seconds", PREVIOUS_SERVER_SECONDS), emit)
         if args.command == "run":
             session.create(emit)
         else:
@@ -1783,6 +2011,10 @@ def command_session(args, emit: Emitter) -> int:
     except StateError as error:
         outcome = {"reason": "error", "failure": None, "state_error": str(error)}
         emit("error", kind="state", message=str(error))
+    except Busy as error:
+        # the run's failure, not the state's: a later run may find the session free
+        outcome = {"reason": "error", "failure": f"busy: {error}", "busy": True}
+        emit("error", kind="runtime", message=f"busy: {error}")
     except TimeoutError as error:
         # the app-server or the host did not answer in time: the run's failure, not the config's (an OSError too)
         outcome = {"reason": "error", "failure": f"TimeoutError: {error}"}
@@ -1797,7 +2029,8 @@ def command_session(args, emit: Emitter) -> int:
         stopped = run.close() if run else None
         snapshot = None
         meta = session.meta if session else {}
-        if meta and session.live and session.home.is_dir():
+        # another process owns the live state: a snapshot taken now could describe neither its state nor ours
+        if meta and session.live and session.home.is_dir() and not outcome.get("busy"):
             try:
                 if run:
                     run.usage.scan()

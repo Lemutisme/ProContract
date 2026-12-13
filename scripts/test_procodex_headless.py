@@ -6,16 +6,22 @@ across processes, the submit gate in the MCP proxy, and the check runner's refus
 own `docker` commands.
 """
 
+import copy
+import errno
 import gzip
 import http.server
 import io
 import json
 import os
+import queue
+import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import procodex_headless as headless
 
@@ -206,6 +212,199 @@ class TaskKeyTest(unittest.TestCase):
             self.assertEqual(session.task_action("generation-2", can_create=True), "continue")
 
 
+class Owners:
+    """A stand-in for an app-server whose driver died, and sessions closed after each test."""
+
+    def server(self):
+        # stands in for an app-server whose driver died: it ends once its stdin closes, as Codex's does
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+        self.addCleanup(lambda: (child.stdin.close(), child.wait(10)))
+        return child
+
+    def session(self, tmp):
+        session = headless.Session(config(tmp), IDENTITY)
+        self.addCleanup(lambda: session.lock_file and session.lock_file.close())
+        return session
+
+    def recorded(self, tmp, child):
+        session = self.session(tmp)
+        session.dir.mkdir(parents=True, exist_ok=True)
+        session.record_server(child.pid)
+        return session
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "process identities are read from Linux's /proc")
+class OwnerTest(Owners, unittest.TestCase):
+    """A session has one owner: one driver, and one app-server, which may outlive a driver that died."""
+
+    def test_an_exiting_app_server_of_the_session_is_waited_for_and_never_signalled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.server()
+            session = self.recorded(tmp, child)
+            waiting = threading.Event()
+            events = Collected()
+
+            def emit(event, /, **fields):
+                events(event, **fields)
+                waiting.set()
+
+            done = threading.Thread(target=session.acquire, args=(30, emit))
+            done.start()
+            self.assertTrue(waiting.wait(10), "the run says it waits")
+            self.assertTrue(done.is_alive() and child.poll() is None)
+            child.stdin.close()   # its driver's pipe closes: it exits on its own
+            done.join(10)
+            self.assertFalse(done.is_alive())
+            self.assertEqual(child.wait(10), 0, "exited by itself, not by a signal")
+            self.assertFalse((Path(tmp) / headless.SERVER_RECORD).exists())
+
+    def test_one_still_running_after_the_wait_makes_the_run_busy_and_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.server()
+            session = self.recorded(tmp, child)
+            with self.assertRaises(headless.Busy):
+                session.acquire(0.2, Collected())
+            self.assertIsNone(child.poll())
+            self.assertTrue((Path(tmp) / headless.SERVER_RECORD).exists(), "kept for the next run")
+
+    def test_a_recorded_process_that_exited_or_whose_pid_now_names_another_is_not_waited_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.server()
+            record = Path(tmp) / headless.SERVER_RECORD
+            identity = headless.process_identity(child.pid)
+            record.write_text(json.dumps({**identity, "start": "0"}))
+            first = self.session(tmp)
+            first.acquire(30, Collected())
+            self.assertFalse(record.exists())
+            first.lock_file.close()
+            child.stdin.close()
+            child.wait(10)
+            record.write_text(json.dumps(identity))
+            self.session(tmp).acquire(30, Collected())
+            self.assertFalse(record.exists())
+
+    def test_a_second_driver_of_the_same_session_is_busy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.session(tmp)
+            first.acquire(30, Collected())
+            with self.assertRaises(headless.Busy):
+                self.session(tmp).acquire(30, Collected())
+            first.lock_file.close()
+            self.session(tmp).acquire(30, Collected())
+
+
+class UnreadableBootId:
+    """The host's boot id, readable `readable` times and then failing as an I/O error would."""
+
+    def __init__(self, readable=0):
+        self.readable = readable
+
+    def read_text(self):
+        if self.readable > 0:
+            self.readable -= 1
+            return Path("/proc/sys/kernel/random/boot_id").read_text()
+        raise OSError(errno.EIO, "simulated boot id read failure")
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "process identities are read from Linux's /proc")
+class UncertainOwnerTest(Owners, unittest.TestCase):
+    """An owner whose identity cannot be established is never taken for one that has exited."""
+
+    def test_an_incomplete_record_or_an_unreadable_identity_is_never_taken_for_an_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = self.server()
+            record = Path(tmp) / headless.SERVER_RECORD
+            record.write_text(json.dumps({"pid": child.pid}))
+            with self.assertRaises(headless.StateError):
+                self.session(tmp).acquire(30, Collected())
+            self.assertEqual(json.loads(record.read_text()), {"pid": child.pid}, "a damaged record is kept")
+            for name, boot in (("unreadable at once", UnreadableBootId()), ("unreadable while waited for",
+                                                                             UnreadableBootId(readable=1))):
+                with self.subTest(name):
+                    record.write_text(json.dumps(headless.process_identity(child.pid)))
+                    kept = record.read_text()
+                    with mock.patch.object(headless, "BOOT_ID", boot), self.assertRaises(headless.Busy):
+                        self.session(tmp).acquire(0.3, Collected())
+                    self.assertEqual(record.read_text(), kept)
+            self.assertIsNone(child.poll(), "never signalled")
+
+    def test_an_app_server_whose_identity_cannot_be_recorded_is_stopped_before_use(self):
+        created = []
+
+        class Recorded(headless.AppServer):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                created.append(self)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            run = headless.Run.__new__(headless.Run)
+            run.session = self.session(tmp)
+            run.session.dir.mkdir(parents=True, exist_ok=True)
+            with mock.patch.object(headless, "AppServer", Recorded), \
+                    mock.patch.object(headless, "BOOT_ID", UnreadableBootId()), self.assertRaises(RuntimeError):
+                run.start_server([sys.executable, "-c", "import sys; sys.stdin.read()"], dict(os.environ), Path(tmp))
+            self.addCleanup(lambda: (created[0].process.stdout.close(), created[0].process.stderr.close()))
+            self.assertIsNone(run.server)
+            self.assertIsNotNone(created[0].process.poll(), "its own child, stopped unused")
+            self.assertFalse((Path(tmp) / headless.SERVER_RECORD).exists())
+
+
+class FakeServer:
+    """The app-server's requests, answered: thread/start opens thread t2."""
+
+    def __init__(self):
+        self.requests = []
+        self.messages = queue.Queue()
+
+    def request(self, method, params, handle, timeout=120.0):
+        self.requests.append((method, params))
+        return {"thread": {"id": "t2"}} if method == "thread/start" else {}
+
+
+class RestartTest(unittest.TestCase):
+    """A recorded task whose first turn provably never took effect starts again in a new thread, with its own intake."""
+
+    def run_for(self, tmp, **task):
+        session = headless.Session(config(tmp), IDENTITY)
+        session.create(Collected())
+        stop = threading.Event()
+        stop.set()   # the run ends at the first look after its first turn was requested
+        run = headless.Run(config(tmp), Path(tmp) / "config.json", session, Collected(), stop)
+        run.server = FakeServer()
+        original = run.intake("Improve the solver.")
+        session.meta["tasks"].append({"index": 1, "key": "generation-1", "thread_id": "t1", "delivery": None,
+                                      "requests": 0, "refused": 0, "intake_sent": 1.0,
+                                      "intake_sha256": headless.hashlib.sha256(original.encode()).hexdigest(), **task})
+        session.meta["tasks"][-1] = {k: v for k, v in session.meta["tasks"][-1].items() if v is not None}
+        session.save()
+        return run, original
+
+    def test_a_recorded_task_restarts_only_with_the_intake_it_was_started_with(self):
+        cases = {"marked and recorded": {}, "a restart interrupted after it opened its thread": {"intake_sent": None}}
+        for name, task in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                run, original = self.run_for(tmp, **task)
+                recorded, saved = copy.deepcopy(run.session.task), run.session.meta_path.read_bytes()
+                # another intake: refused before any request, and the task's record stays as it was
+                with self.assertRaises(headless.StateError):
+                    run.drive("Continue.", "Improve something else.", "generation-1")
+                self.assertEqual(run.server.requests, [])
+                self.assertEqual((run.session.task, run.session.meta_path.read_bytes()), (recorded, saved))
+                # the same intake: a new thread, and the intake it was started with as its first turn
+                self.assertEqual(run.drive("Continue.", "Improve the solver.", "generation-1")["reason"], "terminated")
+                self.assertEqual([method for method, _ in run.server.requests], ["thread/start", "turn/start"])
+                self.assertEqual(run.server.requests[1][1]["input"][0]["text"], original)
+                self.assertEqual((run.session.task["thread_id"], run.session.task["intake_sha256"]),
+                                 ("t2", recorded["intake_sha256"]))
+
+    def test_a_sent_intake_whose_digest_is_missing_is_never_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run, _ = self.run_for(tmp, intake_sha256=None)
+            with self.assertRaises(headless.StateError):
+                run.drive("Continue.", "Improve the solver.", "generation-1")
+            self.assertEqual(run.server.requests, [])
+
+
 class DeliveryTest(unittest.TestCase):
     def run_with(self, tmp, status, commands):
         session = headless.Session(config(tmp), IDENTITY)
@@ -242,6 +441,41 @@ class DeliveryTest(unittest.TestCase):
                                  (unfavourable, [("t1.1", {"type": "issue"})])):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 self.assertIsNotNone(self.run_with(tmp, status, commands).deliverable({"ledger_seq": 0}))
+
+    def test_a_continued_task_the_lane_never_admitted_gets_its_original_intake_again(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.run_with(tmp, {}, [])
+            run.emit = Collected()
+            original = run.intake("Improve the solver.")
+            run.session.task["intake_sha256"] = headless.hashlib.sha256(original.encode()).hexdigest()
+            # the first turn reached Codex, but the lane never committed its admission
+            self.assertEqual(run.continuation("Continue.", "Improve the solver.", "k"), original)
+            self.assertEqual(len(run.emit.of("notice")), 1)
+            # never another task's intake, and never one it cannot check
+            with self.assertRaises(headless.StateError):
+                run.continuation("Continue.", "Improve something else.", "k")
+            with self.assertRaises(headless.StateError):
+                run.continuation("Continue.", None, "k")
+            # admitted: the next turn is the continuation prompt
+            with headless.sqlite3.connect(run.session.home / "pro_contract" / "ledger_1.sqlite") as db:
+                db.execute("CREATE TABLE experiment_events (seq INTEGER, kind TEXT, event_json TEXT)")
+                db.execute("INSERT INTO experiment_events VALUES (1, 'intake', ?)",
+                           (json.dumps({"kind": "intake", "body": {"thread_id": "t1"}}),))
+            self.assertEqual(run.continuation("Continue.", "Improve the solver.", "k"), "Continue.")
+
+    def test_an_issuance_interrupted_before_its_contract_is_a_failure_to_retry_not_a_withheld_delivery(self):
+        interrupted = {"contract_id": None, "phase": "not_verified", "class": "execution_interrupted", "resting": True,
+                       "detail": "issuance was interrupted"}
+        with tempfile.TemporaryDirectory() as tmp:
+            run = self.run_with(tmp, interrupted, [])
+            ended = run.ended_without_contract()
+            self.assertEqual(ended["reason"], "error")
+            self.assertNotIn("delivery_refused", ended)
+            # a rest with no Contract for any other reason is not this: the delivery check decides
+            run.status = {**interrupted, "class": "no_handoff"}
+            self.assertIsNone(run.ended_without_contract())
+            run.status = {"contract_id": None, "phase": "abstained", "resting": True, "detail": "declined"}
+            self.assertEqual(run.ended_without_contract()["reason"], "abstained")
 
     def test_a_new_tasks_intake_states_that_delivery_is_the_hosts_later_step(self):
         with tempfile.TemporaryDirectory() as tmp:
