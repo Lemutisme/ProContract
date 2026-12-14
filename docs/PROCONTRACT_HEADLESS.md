@@ -83,6 +83,8 @@ Docker daemon, and is already isolated. The driver uses what the host gives inst
   it needs root.
 - CODEX_HOME, the ledger and the blobs belong to the driver's user. With a separate executor user, the executor and
   the checks can neither read nor write them.
+- The workspace is an untrusted project in Codex's configuration, so a `.codex/config.toml` there, which the agent can
+  write, never applies. Without that decision, Codex trusts a project when a thread starts in it with full access.
 
 Progress publication (`progress` settings, `publish_progress`) pauses a Docker executor container, so it is not
 offered in this mode. Review computations (`review_execution`) are off.

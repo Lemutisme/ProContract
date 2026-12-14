@@ -89,6 +89,10 @@ class ConfigTest(unittest.TestCase):
             for value in ("yes", 1, None):
                 with self.subTest(authorized=value), self.assertRaises(headless.ConfigError):
                     headless.load_config(written(tmp, config(tmp, mcp={**config(tmp)["mcp"], "authorized": value})))
+            # the workspace is an untrusted project: a project config the agent writes there never applies
+            for loaded in (plain, granted):
+                projects = tomllib.loads(headless.codex_config(loaded, "http://127.0.0.1:2/mcp"))["projects"]
+                self.assertEqual(projects, {"/workspace": {"trust_level": "untrusted"}})
             # a continued session keeps the grant it was admitted with, whichever config a later run brings
             for first, later in ((plain, granted), (granted, plain)):
                 home = Path(tmp) / f"home-{bool(first['mcp'].get('authorized'))}"

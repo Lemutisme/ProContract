@@ -706,6 +706,10 @@ def codex_config(config: dict, proxy_url: str) -> str:
         "mcp_servers": {MCP_SERVER: {"url": proxy_url, "bearer_token_env_var": PROXY_TOKEN_ENV,
                                      "tool_timeout_sec": mcp["tool_timeout_seconds"],
                                      "startup_timeout_sec": 60, "required": True}},
+        # the workspace is an untrusted project, so a .codex/config.toml the agent writes there never applies. Without
+        # a decision, Codex trusts a project when a thread starts there with full access, and its config would then
+        # add or redirect MCP servers, hooks and every other setting for the threads that follow
+        "projects": {config["workspace"]: {"trust_level": "untrusted"}},
     }
     return toml(document)
 
