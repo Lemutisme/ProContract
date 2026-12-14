@@ -22,6 +22,12 @@ pub struct Settings {
     /// The pre-authorized evaluation Principal grant (spec §13.1). Without it no contract is
     /// ever issued in this slice.
     pub evaluation: Option<EvaluationProfile>,
+    /// Explicit host grant for MCP servers, by the names Codex's configuration gives them. An MCP
+    /// server is reachable outside the isolated environment, so a thread with any configured
+    /// server not listed here abstains; without this field every configured server does. Listing
+    /// a server authorizes only that name; it never adds a server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authorized_mcp_servers: Vec<String>,
     /// Automatic repairs per work episode.
     #[serde(default = "default_repair_attempts")]
     pub repair_attempts: u32,

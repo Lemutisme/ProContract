@@ -51,6 +51,7 @@ fn an_evaluation_profile_loads_with_defaults() {
             selector_capture: None,
             review_execution: None,
             progress: None,
+            authorized_mcp_servers: Vec::new(),
             evaluation: Some(EvaluationProfile {
                 capture_provider: None,
                 environment_id: "cleanroom".to_string(),
@@ -108,6 +109,26 @@ fn evidence_settings_are_read_and_default_field_by_field() {
             min_success_permille: None,
         }
     );
+}
+
+#[test]
+fn authorized_mcp_servers_are_read_and_absent_unless_granted() {
+    let home = tempfile::tempdir().expect("tempdir");
+    write_settings(
+        home.path(),
+        r#"{"evaluation": null, "authorized_mcp_servers": ["host"]}"#,
+    );
+    let granted = Settings::load(home.path())
+        .expect("load")
+        .expect("settings");
+    assert_eq!(granted.authorized_mcp_servers, vec!["host".to_string()]);
+    // settings written without a grant stay as they were: no field, so no server is authorized
+    let value = serde_json::to_value(Settings {
+        authorized_mcp_servers: Vec::new(),
+        ..granted
+    })
+    .unwrap();
+    assert!(value.get("authorized_mcp_servers").is_none());
 }
 
 #[test]

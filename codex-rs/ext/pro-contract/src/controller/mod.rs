@@ -94,6 +94,13 @@ impl ProContractExtension {
         };
         let settings = Settings::load(config.codex_home.as_path());
         let loaded = settings.as_ref().ok().and_then(Option::as_ref);
+        let mut mcp_servers: Vec<&str> = config
+            .mcp_servers
+            .get()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        mcp_servers.sort_unstable();
         let facts = EligibilityFacts {
             feature_enabled: true,
             internal_or_subagent: matches!(
@@ -107,6 +114,7 @@ impl ProContractExtension {
                 .iter()
                 .map(|environment| environment.environment_id.as_str())
                 .collect(),
+            mcp_servers,
             notify_configured: config.notify.is_some(),
             hooks_enabled: config.features.enabled(Feature::CodexHooks),
         };

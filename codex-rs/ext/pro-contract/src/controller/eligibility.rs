@@ -1,8 +1,9 @@
 //! Whether a thread may receive contracts at all (spec §6.0, §13).
 //!
-//! Configured MCP servers do not make a thread abstain. A host that grants the executor MCP
-//! tools has authorized them like any other tool; the contract still binds what is owed and
-//! only the verifier's judgment records progress.
+//! A configured MCP server is reachable outside the isolated environment, so it makes the thread
+//! abstain unless the host's settings name it in `authorized_mcp_servers`. Each configured server
+//! is checked by name: authorizing one never covers another, and finding a server never authorizes
+//! it.
 
 use crate::EvaluationProfile;
 use crate::Settings;
@@ -16,6 +17,8 @@ pub(crate) struct EligibilityFacts<'a> {
     pub settings: Option<&'a Settings>,
     /// Ids of the environments selected for the thread.
     pub environment_ids: Vec<&'a str>,
+    /// Names of the MCP servers configured for the thread, sorted.
+    pub mcp_servers: Vec<&'a str>,
     pub notify_configured: bool,
     pub hooks_enabled: bool,
 }
@@ -47,6 +50,20 @@ pub(crate) fn eligibility<'a>(facts: &EligibilityFacts<'a>) -> Eligibility<'a> {
         return abstain(
             "the executor environment is not exactly the configured isolated container",
         );
+    }
+    let authorized = facts
+        .settings
+        .map(|settings| settings.authorized_mcp_servers.as_slice())
+        .unwrap_or_default();
+    if let Some(server) = facts
+        .mcp_servers
+        .iter()
+        .find(|server| !authorized.iter().any(|name| name == *server))
+    {
+        return abstain(&format!(
+            "MCP server `{server}` is reachable outside the isolated environment and the host \
+             settings do not authorize it"
+        ));
     }
     if facts.notify_configured {
         return abstain("a notify command runs outside the isolated environment");

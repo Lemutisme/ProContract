@@ -19,6 +19,8 @@ import sys
 import tarfile
 import tempfile
 import threading
+import tomllib
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -73,6 +75,29 @@ class ConfigTest(unittest.TestCase):
                            config(tmp, workspace="relative")):
                 with self.subTest(broken=broken), self.assertRaises(headless.ConfigError):
                     headless.load_config(written(tmp, broken))
+
+    def test_the_lane_may_use_the_host_mcp_server_only_when_the_host_config_authorizes_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plain = headless.load_config(written(tmp, config(tmp)))
+            granted = headless.load_config(written(tmp, config(tmp, mcp={**config(tmp)["mcp"], "authorized": True})))
+            # Codex is configured with the same single server either way; only the host's grant differs
+            for loaded in (plain, granted):
+                servers = tomllib.loads(headless.codex_config(loaded, "http://127.0.0.1:2/mcp"))["mcp_servers"]
+                self.assertEqual(list(servers), [headless.MCP_SERVER])
+            self.assertNotIn("authorized_mcp_servers", headless.contract_settings(plain))
+            self.assertEqual(headless.contract_settings(granted)["authorized_mcp_servers"], [headless.MCP_SERVER])
+            for value in ("yes", 1, None):
+                with self.subTest(authorized=value), self.assertRaises(headless.ConfigError):
+                    headless.load_config(written(tmp, config(tmp, mcp={**config(tmp)["mcp"], "authorized": value})))
+            # a continued session keeps the grant it was admitted with, whichever config a later run brings
+            for first, later in ((plain, granted), (granted, plain)):
+                home = Path(tmp) / f"home-{bool(first['mcp'].get('authorized'))}"
+                session, emit = types.SimpleNamespace(home=home), Collected()
+                headless.prepare_home(session, first, Path(tmp) / "config.json", "http://127.0.0.1:2/mcp", emit)
+                headless.prepare_home(session, later, Path(tmp) / "config.json", "http://127.0.0.1:3/mcp", emit)
+                kept = json.loads((home / "pro_contract" / "settings.json").read_text())
+                self.assertEqual(kept, headless.contract_settings(first))
+                self.assertEqual(len(emit.of("notice")), 1)
 
 
 class SnapshotTest(unittest.TestCase):

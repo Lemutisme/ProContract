@@ -161,7 +161,7 @@ CONFIG_KEYS = {
 }
 MODEL_KEYS = {"name": str, "reasoning_effort": (str, type(None)), "base_url": str, "api_key_env": str}
 MCP_KEYS = {"url": str, "bearer_token_env": str, "tool_timeout_seconds": int, "submit_tools": list,
-            "candidate_argument": str, "wait_tool": str}
+            "candidate_argument": str, "wait_tool": str, "authorized": bool}
 EXECUTOR_KEYS = {"uid": (int, type(None)), "gid": (int, type(None)), "check_uid": (int, type(None)),
                  "check_gid": (int, type(None)), "home": str, "pass_env": list}
 TASK_KEYS = {"check": (str, type(None)), "check_timeout_seconds": int, "successor_sessions": (int, type(None)),
@@ -740,6 +740,10 @@ def contract_settings(config: dict) -> dict:
             "reference_command": None,
         },
         "repair_attempts": task.get("repair_attempts", 1),
+        # the host's own decision, never the agent's: the lane runs with the one MCP server this driver configures
+        # (its proxy to the host's tools) only when the host's config authorizes it; any other server still makes
+        # the lane abstain
+        **({"authorized_mcp_servers": [MCP_SERVER]} if config["mcp"].get("authorized") else {}),
         "worker": {"model": None, "reasoning_effort": None,
                    "deadline_secs": task.get("worker_deadline_seconds", 900)},
         # a successor never issues a new contract or grant; None means no explicit ceiling

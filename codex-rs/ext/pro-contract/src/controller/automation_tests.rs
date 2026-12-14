@@ -633,6 +633,7 @@ async fn lane_with(ports: FakePorts, reference: Option<&str>) -> Lane {
         selector_capture: None,
         review_execution: None,
         progress: None,
+        authorized_mcp_servers: Vec::new(),
         evaluation: Some(profile.clone()),
         repair_attempts: 1,
         succession: None,
