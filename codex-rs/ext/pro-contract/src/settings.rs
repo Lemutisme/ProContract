@@ -197,8 +197,9 @@ pub enum CheckExecution {
     #[default]
     Container,
     /// `docker` is the host's own docker-compatible runner, for a host that is already an
-    /// isolated worker without a container runtime. A check runs as `user` with no new
-    /// privileges, on read-only copies of its inputs. It shares the worker's network, its
+    /// isolated worker without a container runtime. A check runs as `user`, a dedicated non-root
+    /// user that the runner requires, with no new privileges, on copies of its inputs that user
+    /// cannot change. It shares the worker's network, its
     /// filesystem as far as `user`'s permissions allow, and the worker's resource limits: it has
     /// no network isolation, no CPU or memory limits of its own and no container image. The
     /// runner refuses any isolation option beyond these.

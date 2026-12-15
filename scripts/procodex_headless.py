@@ -36,15 +36,18 @@ a rest without an assessment withholds the request and fails the run.
 
 Execution. The executor environment is a local `codex exec-server` started through the
 `executor` subcommand, which drops to the configured executor user when the driver runs as
-root. Candidate checks are host-managed (the lane's `execution: host_managed`): they run through
-the `local-container` subcommand, a docker-compatible runner for exactly the commands the check
-pipeline issues. It copies each read-only mount, places the copy at its container path by a
-link, and runs the pipeline as the configured check user with no new privileges, one check at a
-time, stopping every process of that user after each. A check shares the worker's network, its
-filesystem as far as the check user's permissions allow, and its resource limits; the container
-paths are absolute paths of the worker. The runner refuses the isolation it cannot give (a
-network or capability option), rather than accept it unenforced. The controller's state
-(CODEX_HOME, the ledger and blobs) stays readable only by the driver's user.
+root. Candidate checks are host-managed (the lane's `execution: host_managed`): they run
+through the `local-container` subcommand, a docker-compatible runner for exactly the commands
+the check pipeline issues. A check runs only as a dedicated non-root check user, neither the
+driver's nor the executor's (`executor.check_uid`, required when `task.check` is set; the
+runner refuses any other). The runner copies each read-only mount, leaves the copy unwritable
+by that user, places it at its container path by a link, and runs the pipeline as that user
+with no new privileges, one check at a time, stopping every process of that user after each. A
+check shares the worker's network, its filesystem as far as the check user's permissions allow,
+and its resource limits; the container paths are absolute paths of the worker. The runner
+refuses the isolation it cannot give (a network or capability option), rather than accept it
+unenforced. The controller's state (CODEX_HOME, the ledger and blobs) stays readable only by
+the driver's user.
 
 State. Everything a task needs is under `state_dir`: CODEX_HOME and driver.json. Once a run
 uses the live state it removes any earlier snapshot, and at its exit it writes its own
@@ -202,7 +205,15 @@ def load_config(path: Path) -> dict:
         raise ConfigError("executor.uid and executor.gid go together")
     if (executor.get("check_uid") is None) != (executor.get("check_gid") is None):
         raise ConfigError("executor.check_uid and executor.check_gid go together")
+    if executor.get("check_uid") is not None:
+        try:
+            dedicated_check_user((executor["check_uid"], executor["check_gid"]), executor.get("uid"))
+        except ValueError as error:
+            raise ConfigError(f"executor.check_uid: {error}") from error
     task = _strict("task", config["task"], TASK_KEYS, set())
+    if task.get("check") is not None and executor.get("check_uid") is None:
+        raise ConfigError("task.check runs host-managed checks, which need a dedicated non-root check user: set "
+                          "executor.check_uid and executor.check_gid")
     for key in ("check_timeout_seconds", "repair_attempts", "worker_deadline_seconds"):
         if key in task and task[key] < (0 if key == "repair_attempts" else 1):
             raise ConfigError(f"task.{key} is out of range")
@@ -725,8 +736,8 @@ def environments_config(config: dict, config_path: Path) -> str:
 
 def contract_settings(config: dict) -> dict:
     task, executor = config["task"], config["executor"]
-    check_user = (f"{executor['check_uid']}:{executor['check_gid']}" if executor.get("check_uid") is not None
-                  else f"{os.getuid()}:{os.getgid()}")
+    # never the driver's own identity: without a check user no check is configured, and the runner refuses one
+    check_user = f"{executor['check_uid']}:{executor['check_gid']}" if executor.get("check_uid") is not None else ""
     settings = {
         "evaluation": {
             "environment_id": ENVIRONMENT_ID,
@@ -916,6 +927,8 @@ def parse_run(args: list[str]) -> dict:
             elif flag == "--security-opt" and value != "no-new-privileges":
                 raise ValueError(f"unsupported security option {value!r}")
             elif flag == "--user":
+                if not value:
+                    dedicated_check_user(None)
                 user, _, group = value.partition(":")
                 if not (user.isdigit() and group.isdigit()):
                     raise ValueError("--user must be uid:gid")
@@ -970,6 +983,7 @@ def command_local_container(args: list[str]) -> int:
     if args[:1] == ["run"]:
         try:
             run = parse_run(args[1:])
+            dedicated_check_user(run["user"])
         except ValueError as error:
             print(f"procodex-local-container: {error}", file=sys.stderr)
             return 125
@@ -989,7 +1003,7 @@ def local_run(run: dict) -> int:
         directory = RUN_ROOT / run["name"]
         shutil.rmtree(directory, ignore_errors=True)
         directory.mkdir(mode=0o755)
-        uid, gid = run["user"] or (os.getuid(), os.getgid())
+        uid, gid = run["user"]
         placed = []
         try:
             for index, (source, target) in enumerate(run["mounts"]):
@@ -998,6 +1012,7 @@ def local_run(run: dict) -> int:
                     shutil.copytree(source, copy, symlinks=True)
                 else:
                     shutil.copy2(source, copy)
+                read_only(copy)
                 place(copy, Path(target))
                 placed.append(Path(target))
             for scratch in SCRIPT_SCRATCH:
@@ -1028,10 +1043,9 @@ def local_run(run: dict) -> int:
             return child.wait()
         finally:
             kill_group_from(directory)
-            if (uid, gid) != (os.getuid(), os.getgid()):
-                # checks run one at a time as their own user: a descendant that called setsid would
-                # otherwise survive into the next check
-                stop_user(uid, gid)
+            # checks run one at a time as their own user: a descendant that called setsid would otherwise survive into
+            # the next check
+            stop_user(uid, gid)
             for target in placed:
                 with contextlib.suppress(OSError):
                     if target.is_symlink():
@@ -1039,6 +1053,31 @@ def local_run(run: dict) -> int:
             for scratch in SCRIPT_SCRATCH:
                 shutil.rmtree(scratch, ignore_errors=True)
             shutil.rmtree(directory, ignore_errors=True)
+
+
+def dedicated_check_user(user: tuple[int, int] | None, executor_uid: int | None = None) -> tuple[int, int]:
+    """The user a host-managed check runs as: given, not root, and neither the driver's user nor the executor's. Its
+    processes are stopped after each check, and the copies of the inputs are not its to change."""
+    if user is None:
+        raise ValueError("a host-managed check needs a dedicated non-root check user (executor.check_uid and "
+                         "executor.check_gid); none is configured")
+    uid, gid = user
+    if uid <= 0 or gid <= 0:
+        raise ValueError(f"a host-managed check never runs as root (uid {uid}, gid {gid})")
+    if uid == os.geteuid():
+        raise ValueError(f"a host-managed check never runs as the driver's user (uid {uid})")
+    if executor_uid is not None and uid == executor_uid:
+        raise ValueError(f"a host-managed check never runs as the executor's user (uid {uid})")
+    return uid, gid
+
+
+def read_only(path: Path) -> None:
+    """No write permission for group or others on a copy the driver's user owns: the check user reads it, never
+    changes it."""
+    for item in [path, *(path.rglob("*") if path.is_dir() and not path.is_symlink() else [])]:
+        mode = item.lstat().st_mode
+        if not stat.S_ISLNK(mode):
+            os.chmod(item, stat.S_IMODE(mode) & ~0o022)
 
 
 def place(copy: Path, target: Path) -> None:
@@ -1482,7 +1521,7 @@ class Run:
         separated = self.executor_user is not None and os.geteuid() == 0
         return {"controller_uid": os.geteuid(),
                 "executor_uid": self.executor_user[0] if separated else os.geteuid(),
-                "check_uid": self.check_user[0] if self.check_user and os.geteuid() == 0 else os.geteuid(),
+                "check_uid": self.check_user[0] if self.check_user and os.geteuid() == 0 else None,
                 "separated": separated}
 
     def prepare_users(self) -> None:

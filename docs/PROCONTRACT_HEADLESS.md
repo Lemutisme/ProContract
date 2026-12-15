@@ -59,7 +59,7 @@ A JSON object; unknown keys and wrong types are refused.
 | `model` | `name`, `reasoning_effort`, `base_url` (a Responses endpoint) and `api_key_env`. Every role uses this provider: the executor, the drafter, prober, reviewer and selector, and successors. |
 | `system_prompt` | The executor's developer instructions, given to each new task. |
 | `mcp` | The host's MCP endpoint (`url`, local HTTP only, and `bearer_token_env`), `tool_timeout_seconds`, the host's `submit_tools`, the `candidate_argument` of a submit tool that names the candidate directory (relative to the workspace), the host's `wait_tool`, and `authorized`. `authorized: true` is the host's grant for the lane to run with this server: the driver names it (`host`) in the lane's `authorized_mcp_servers`. Without it the lane abstains, as it does for any MCP server, which is reachable outside the isolated environment. Any other configured server makes it abstain either way. The grant is written into the lane's settings when the session is created and kept for every later task of the session. |
-| `executor` | `uid`/`gid` of the executor, `check_uid`/`check_gid` of candidate checks, the executor's `home`, and the environment variables it may `pass_env`. |
+| `executor` | `uid`/`gid` of the executor, `check_uid`/`check_gid` of candidate checks, the executor's `home`, and the environment variables it may `pass_env`. The check user is dedicated: not root, and neither the driver's user nor the executor's. It is required when `task.check` is set. Without it no check is configured, and the check runner refuses to run one. |
 | `task` | The task grant: `check` (a command run over each frozen candidate), `check_timeout_seconds`, `successor_sessions`, `task_seconds`, `repair_attempts`, `worker_deadline_seconds`. Written into the lane's settings when the session is created and kept for every later task of the session. |
 | `shell_environment_exclude` | Variables the executor's commands never see. |
 | `max_refused_deliveries` | How many refused deliveries one task may have before the run ends with the refusal. |
@@ -77,10 +77,12 @@ Docker daemon, and is already isolated. The driver uses what the host gives inst
   `procodex_headless.py local-container` as its `docker`, and the check pipeline asks that runner only for what it gives:
   the check user with no new privileges, and read-only mounts. The runner accepts exactly the commands the pipeline issues
   (`image inspect`, `run` with read-only mounts, `rm -f`). It refuses any other, and any option it could not enforce,
-  such as a network or capability option, rather than accept it unenforced. It copies each read-only mount, links the
-  copy at its container path, and runs the pipeline as the check user with no new privileges and scratch directories
-  that user owns. It runs one check at a time, and stops every process of the check user after each check, including
-  one that left its process group.
+  such as a network or capability option, rather than accept it unenforced. It runs a check only as the dedicated check
+  user, and refuses a missing user, root, the driver's user or the executor's, before anything runs. It copies each
+  read-only mount, leaves the copy owned by the driver's user and unwritable by group or others, so the check user can
+  read it but not change it, and links it at its container path. It runs the pipeline as the check user with no new
+  privileges and scratch directories that user owns. It runs one check at a time, and stops every process of the check
+  user after each check, including one that left its process group.
 - A host-managed check shares the worker's network, its filesystem as far as the check user's permissions allow, and its
   resource limits. It has no network isolation, no CPU or memory limit of its own, and no container image (the image
   identity it reports names this runtime). The container paths (`/candidate`, `/pc`, `/pc-base`, `/inputs/NAME`) are

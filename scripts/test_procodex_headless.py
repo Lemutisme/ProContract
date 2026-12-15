@@ -104,6 +104,27 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(len(emit.of("notice")), 1)
 
 
+    def test_a_check_runs_only_as_a_dedicated_non_root_user(self):
+        dune = {"uid": 10001, "gid": 10001, "check_uid": 10002, "check_gid": 10002, "home": "/tmp/exec-home"}
+        with tempfile.TemporaryDirectory() as tmp:
+            # Dune's users, with a check: accepted, and the check runs as its own user
+            loaded = headless.load_config(written(tmp, config(tmp, executor=dune, task={"check": "make test"})))
+            self.assertEqual(headless.contract_settings(loaded)["evaluation"]["check"]["user"], "10002:10002")
+            # no check and no check user: accepted, and the check user is never the driver's own
+            plain = headless.load_config(written(tmp, config(tmp)))
+            self.assertEqual(headless.contract_settings(plain)["evaluation"]["check"]["user"], "")
+            refused = [({"home": "/h"}, {"check": "make test"}, "need a dedicated non-root check user"),
+                       ({**dune, "check_uid": 0, "check_gid": 0}, {}, "never runs as root"),
+                       ({**dune, "check_gid": 0}, {}, "never runs as root"),
+                       ({**dune, "check_uid": 10001}, {}, "never runs as the executor's user")]
+            for executor, task, reason in refused:
+                with self.subTest(executor=executor, task=task), self.assertRaisesRegex(headless.ConfigError, reason):
+                    headless.load_config(written(tmp, config(tmp, executor=executor, task=task)))
+            with mock.patch.object(headless.os, "geteuid", return_value=4242), \
+                    self.assertRaisesRegex(headless.ConfigError, "never runs as the driver's user"):
+                headless.load_config(written(tmp, config(tmp, executor={**dune, "check_uid": 4242})))
+
+
 class SnapshotTest(unittest.TestCase):
     def session(self, tmp):
         session = headless.Session(config(tmp), IDENTITY)
@@ -692,6 +713,33 @@ class LocalContainerTest(unittest.TestCase):
                         ["--name", "n", "--privileged", "--entrypoint", "bash", "img"]):
             with self.subTest(refused=refused), self.assertRaises(ValueError):
                 headless.parse_run(refused)
+
+    def test_a_check_never_runs_without_a_dedicated_user_and_its_inputs_are_not_its_to_change(self):
+        rest = ["--name", "n", "--entrypoint", "bash", "img"]
+        cases = [([], {}, "none is configured"), (["--user", ""], {}, "none is configured"),
+                 (["--user", "0:0"], {}, "never runs as root"),
+                 (["--user", "4242:4242"], {"return_value": 4242}, "never runs as the driver's user")]
+        for user, euid, reason in cases:
+            with self.subTest(user=user), mock.patch.object(headless, "local_run") as run, \
+                    mock.patch.object(headless.os, "geteuid", **(euid or {"return_value": 0})), \
+                    mock.patch("sys.stderr", new_callable=io.StringIO) as stderr:
+                # refused before anything runs
+                self.assertEqual(headless.command_local_container(["run", *user, *rest]), 125)
+                run.assert_not_called()
+                self.assertIn(reason, stderr.getvalue())
+        with mock.patch.object(headless, "local_run", return_value=0) as run:
+            self.assertEqual(headless.command_local_container(["run", "--user", "10002:10002", *rest]), 0)
+            self.assertEqual(run.call_args.args[0]["user"], (10002, 10002))
+        # the copies the runner places are the driver's user's, and no one else may write them
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "copy"
+            (tree / "sub").mkdir(parents=True)
+            (tree / "sub" / "f").write_text("x")
+            os.chmod(tree / "sub" / "f", 0o666)
+            os.chmod(tree / "sub", 0o777)
+            headless.read_only(tree)
+            for item in (tree, tree / "sub", tree / "sub" / "f"):
+                self.assertEqual(item.stat().st_mode & 0o022, 0, item)
 
     def test_the_lane_asks_for_host_managed_checks_and_isolation_they_lack_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
