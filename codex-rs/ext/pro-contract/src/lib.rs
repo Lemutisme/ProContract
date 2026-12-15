@@ -56,6 +56,7 @@ pub use controller::runtime::StatusRecord;
 pub use execution::ExecutionReceipt;
 pub use execution::ExecutionState;
 pub use settings::CheckEnvironment;
+pub use settings::CheckExecution;
 pub use settings::EvaluationProfile;
 pub use settings::EvidenceSettings;
 pub use settings::ProgressSettings;

@@ -24,6 +24,7 @@ fn settings() -> Settings {
             workspace_host_root: PathBuf::from("/tmp/ws"),
             excluded_paths: vec![],
             check: CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: Vec::new(),
                 docker: "docker".to_string(),
                 image: "img".to_string(),

@@ -173,6 +173,9 @@ pub struct CaptureProvider {
 pub struct CheckEnvironment {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inputs: Vec<TaskInput>,
+    /// How `docker` runs each check, and so what isolation the check has.
+    #[serde(default, skip_serializing_if = "CheckExecution::is_container")]
+    pub execution: CheckExecution,
     pub docker: String,
     pub image: String,
     pub user: String,
@@ -183,6 +186,33 @@ pub struct CheckEnvironment {
     pub build_command: Option<String>,
     /// Path of the built candidate program, relative to the candidate root.
     pub candidate_command: Option<String>,
+}
+
+/// How candidate checks are executed. A check is asked only for the isolation its mode provides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckExecution {
+    /// `docker` is Docker: each check runs in a fresh container of `image` with no network, all
+    /// capabilities dropped and no new privileges, as `user`, with read-only mounts.
+    #[default]
+    Container,
+    /// `docker` is the host's own docker-compatible runner, for a host that is already an
+    /// isolated worker without a container runtime. A check runs as `user` with no new
+    /// privileges, on read-only copies of its inputs. It shares the worker's network, its
+    /// filesystem as far as `user`'s permissions allow, and the worker's resource limits: it has
+    /// no network isolation, no CPU or memory limits of its own and no container image. The
+    /// runner refuses any isolation option beyond these.
+    HostManaged,
+}
+
+impl CheckExecution {
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde's skip_serializing_if passes a reference"
+    )]
+    fn is_container(&self) -> bool {
+        *self == CheckExecution::Container
+    }
 }
 
 /// Provisioner-owned input files, independent of the candidate workspace.

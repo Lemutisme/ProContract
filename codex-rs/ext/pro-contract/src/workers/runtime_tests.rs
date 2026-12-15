@@ -67,6 +67,7 @@ fn reviewer_tool_registration_uses_opened_grant_not_configuration_intent() {
     let evidence = evidence
         .with_execution(
             crate::CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: vec![],
                 docker: "/unavailable-test-docker".into(),
                 image: "test-image".into(),

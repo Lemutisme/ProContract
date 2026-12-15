@@ -20,6 +20,7 @@ fn fixture_with_resources(
 ) -> Result<InspectionGrant, String> {
     InspectionGrant::open(
         crate::CheckEnvironment {
+            execution: crate::CheckExecution::Container,
             inputs: Vec::new(),
             docker: "docker".into(),
             image: "pinned-image".into(),

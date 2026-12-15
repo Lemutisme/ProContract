@@ -501,6 +501,7 @@ async fn invalid_inspection_does_not_spend_an_execution_reservation() {
     evidence = evidence
         .with_execution(
             crate::CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: vec![],
                 docker: "/nonexistent-test-docker".into(),
                 image: "pinned".into(),
@@ -748,6 +749,7 @@ async fn runtime_capabilities_expose_text_only_reads_and_resolved_computation_gr
     evidence = evidence
         .with_execution(
             crate::CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: vec![],
                 docker: "/unavailable-test-docker".into(),
                 image: "check-image".into(),
@@ -1158,6 +1160,7 @@ fn archived_computations_keep_stable_sources_without_renewing_a_spent_grant() {
     use std::time::Duration;
     let (root, evidence) = fixture("artifact");
     let environment = crate::CheckEnvironment {
+        execution: crate::CheckExecution::Container,
         inputs: vec![],
         docker: "unused-docker".into(),
         image: "pinned-image".into(),
@@ -1411,6 +1414,7 @@ sys.stdout.buffer.write(out.getvalue())
     std::fs::write(workspace.join("hindsight.json"), "changed after freeze").unwrap();
     std::fs::write(workspace.join("live-after-capture.txt"), "not an input").unwrap();
     let environment = crate::CheckEnvironment {
+        execution: crate::CheckExecution::Container,
         inputs: Vec::new(),
         docker: "docker".into(),
         image,
@@ -1727,6 +1731,7 @@ async fn baseline_and_current_computation_preserves_both_source_subjects() {
         .with_baseline(baseline)
         .with_execution(
             crate::CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: vec![],
                 docker: "docker".into(),
                 image,
@@ -1831,6 +1836,7 @@ fn inspection_fixture(
     evidence
         .with_execution(
             crate::CheckEnvironment {
+                execution: crate::CheckExecution::Container,
                 inputs: vec![],
                 docker: "docker".into(),
                 image,

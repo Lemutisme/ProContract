@@ -12,6 +12,7 @@ use super::pipeline_script;
 use super::shell_quote;
 use super::write_case_inputs;
 use crate::CheckEnvironment;
+use crate::CheckExecution;
 use crate::DifferentialCase;
 use crate::EvidenceClass;
 use crate::EvidencePolicy;
@@ -133,6 +134,56 @@ async fn reference_adapter_rejects_failed_containers_and_incomplete_observations
             matches!(result, Err(super::CheckError::Launch(_))),
             "{result:?}"
         );
+    }
+}
+
+#[tokio::test]
+async fn a_host_managed_check_asks_its_runner_only_for_what_it_provides_and_says_so() {
+    let root = tempfile::tempdir().unwrap();
+    let runner = root.path().join("host-runner");
+    let runs = root.path().join("runs");
+    // a docker-compatible host runner: an immutable identity for the image, and a record of each run
+    write_executable(
+        &runner,
+        &format!(
+            "#!/bin/sh\ncase \"$1\" in\n  image) echo sha256:{} ;;\n  run) printf '%s\\n' \"$*\" >> '{}' ;;\nesac\n",
+            "a".repeat(64),
+            runs.display()
+        ),
+    )
+    .unwrap();
+    let (base, candidate) = (root.path().join("base"), root.path().join("candidate"));
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::create_dir_all(&candidate).unwrap();
+    let policy = EvidencePolicy {
+        reference_command: None,
+        differential: Vec::new(),
+        sealed: Vec::new(),
+        ..policy()
+    };
+    for execution in [CheckExecution::Container, CheckExecution::HostManaged] {
+        let env = CheckEnvironment {
+            execution,
+            docker: runner.display().to_string(),
+            ..test_env("checks".into(), 30)
+        };
+        let receipts = super::run(&env, &candidate, &base, &policy).await.unwrap();
+        let recorded = std::fs::read_to_string(&runs).unwrap();
+        let run = recorded.lines().last().unwrap();
+        let managed = execution == CheckExecution::HostManaged;
+        // the network and capability isolation only a container gives is never asked of the host
+        assert_eq!(run.contains("--network none"), !managed, "{run}");
+        assert_eq!(run.contains("--cap-drop ALL"), !managed, "{run}");
+        assert!(
+            run.contains("--security-opt no-new-privileges --user 1000:1000"),
+            "{run}"
+        );
+        // and what the reviewer reads says how the checks ran
+        let stated = receipts
+            .environment
+            .first()
+            .is_some_and(|line| line.starts_with("execution: host-managed, no container"));
+        assert_eq!(stated, managed, "{:?}", receipts.environment);
     }
 }
 
@@ -430,6 +481,7 @@ fn case_inputs_are_written_inside_their_directory() -> std::io::Result<()> {
 
 fn test_env(image: String, timeout_secs: u64) -> CheckEnvironment {
     CheckEnvironment {
+        execution: crate::CheckExecution::Container,
         inputs: Vec::new(),
         docker: "docker".to_string(),
         image,

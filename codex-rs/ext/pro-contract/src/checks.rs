@@ -15,6 +15,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::CheckEnvironment;
+use crate::CheckExecution;
 use crate::DifferentialCase;
 use crate::EvidencePolicy;
 use crate::digest_of;
@@ -540,8 +541,9 @@ pub(crate) async fn pin_environment(
     })
 }
 
-/// Runs `pipeline.sh` from `pipeline_dir` in a fresh, network-less container with each
-/// `(host, container)` directory mounted read-only, and returns its stdout.
+/// Runs `pipeline.sh` from `pipeline_dir` with each `(host, container)` directory mounted
+/// read-only, and returns its stdout: in a fresh, network-less container, or through the host's
+/// runner, which is asked only for the isolation it provides (`CheckExecution`).
 async fn run_container(
     env: &CheckEnvironment,
     pipeline_dir: &Path,
@@ -559,23 +561,23 @@ async fn run_container(
     // The container user only needs to read the mounts; it works in its own copies.
     command_output("chmod", &chmod, timeout).await?;
     let name = unique_name();
-    let mut args: Vec<String> = [
-        "run",
-        "--rm",
-        "--name",
-        &name,
-        "--network",
-        "none",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--user",
-        &env.user,
-    ]
-    .iter()
-    .map(ToString::to_string)
-    .collect();
+    let isolation: &[&str] = match env.execution {
+        CheckExecution::Container => &[
+            "--network",
+            "none",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+        ],
+        CheckExecution::HostManaged => &["--security-opt", "no-new-privileges"],
+    };
+    let mut args: Vec<String> = ["run", "--rm", "--name", &name]
+        .iter()
+        .chain(isolation)
+        .chain(&["--user", &env.user])
+        .map(ToString::to_string)
+        .collect();
     let all_mounts = mounts
         .iter()
         .map(|(host, container)| (host.display().to_string(), container.to_string()))
@@ -698,6 +700,16 @@ fn scratch_dir(dir: &Path, purpose: &str) -> PathBuf {
     dir.with_file_name(format!("{name}.{purpose}-{}", unique_name()))
 }
 
+/// The isolation of a host-managed check, as its receipts state it.
+fn host_managed_environment(env: &CheckEnvironment) -> String {
+    format!(
+        "execution: host-managed, no container: as user {} with no new privileges, on read-only \
+         copies of its inputs; sharing the worker's network, its filesystem as far as that \
+         user's permissions allow, and its resource limits",
+        env.user
+    )
+}
+
 /// Build and candidate tests each get a sixth of the container budget, so a hanging step is the
 /// candidate's failure while the container timeout stays an infrastructure backstop.
 fn step_timeout_secs(env: &CheckEnvironment) -> u64 {
@@ -757,7 +769,11 @@ pub async fn run(
     )
     .await?;
     let text = completed_lines(&stdout.stdout);
-    let (steps, environment, complete) = parse_output(text, policy);
+    let (steps, mut environment, complete) = parse_output(text, policy);
+    if env.execution == CheckExecution::HostManaged {
+        // what the reviewer reads before the toolchain lines: the isolation these checks had
+        environment.insert(0, host_managed_environment(env));
+    }
     let complete = complete && stdout.receipt.completed();
     let environment_digest = digest_of("check_environment", &(&image_id, &environment));
     Ok(CheckReceipts {

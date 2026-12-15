@@ -73,21 +73,27 @@ Docker daemon, and is already isolated. The driver uses what the host gives inst
 - The executor environment is a local `codex exec-server`, started through `procodex_headless.py executor`, which
   keeps only the passed environment, drops to the executor user when the driver runs as root, and sets
   `no_new_privs`.
-- The checks run through `procodex_headless.py local-container`, named as the check environment's `docker`. It
-  accepts exactly the commands the check pipeline issues (`image inspect`, `run` with read-only mounts, `rm -f`) and
-  refuses any other. It copies each read-only mount, links the copy at its container path, runs the pipeline as the
-  check user with scratch directories that user owns, runs one check at a time, and stops every process of the check
-  user after each check, including one that left its process group. It is not Docker's isolation: `--network none`
-  is accepted but not enforced (the host's network policy applies), there are no resource limits of its own, and
-  the container paths (`/candidate`, `/pc`, `/pc-base`, `/inputs/NAME`) are absolute paths of the host, which is why
-  it needs root.
+- The checks are host-managed. The lane's check environment says `execution: host_managed` and names
+  `procodex_headless.py local-container` as its `docker`, and the check pipeline asks that runner only for what it gives:
+  the check user with no new privileges, and read-only mounts. The runner accepts exactly the commands the pipeline issues
+  (`image inspect`, `run` with read-only mounts, `rm -f`). It refuses any other, and any option it could not enforce,
+  such as a network or capability option, rather than accept it unenforced. It copies each read-only mount, links the
+  copy at its container path, and runs the pipeline as the check user with no new privileges and scratch directories
+  that user owns. It runs one check at a time, and stops every process of the check user after each check, including
+  one that left its process group.
+- A host-managed check shares the worker's network, its filesystem as far as the check user's permissions allow, and its
+  resource limits. It has no network isolation, no CPU or memory limit of its own, and no container image (the image
+  identity it reports names this runtime). The container paths (`/candidate`, `/pc`, `/pc-base`, `/inputs/NAME`) are
+  absolute paths of the host, which is why the runner needs root. The check receipts the reviewer reads open with this
+  statement.
 - CODEX_HOME, the ledger and the blobs belong to the driver's user. With a separate executor user, the executor and
   the checks can neither read nor write them.
 - The workspace is an untrusted project in Codex's configuration, so a `.codex/config.toml` there, which the agent can
   write, never applies. Without that decision, Codex trusts a project when a thread starts in it with full access.
 
 Progress publication (`progress` settings, `publish_progress`) pauses a Docker executor container, so it is not
-offered in this mode. Review computations (`review_execution`) are off.
+offered in this mode. Review computations (`review_execution`) are off: the runner would refuse the container isolation
+they ask for.
 
 ## Tasks, deliveries and rest
 

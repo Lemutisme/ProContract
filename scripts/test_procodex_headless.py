@@ -678,7 +678,7 @@ class ProxyTest(unittest.TestCase):
 
 class LocalContainerTest(unittest.TestCase):
     def test_only_the_check_pipelines_own_run_is_accepted(self):
-        run = headless.parse_run(["--rm", "--name", "pro-contract-check-1", "--network", "none", "--cap-drop", "ALL",
+        run = headless.parse_run(["--rm", "--name", "pro-contract-check-1",
                                   "--security-opt", "no-new-privileges", "--user", "10002:10002",
                                   "-v", "/w/candidate:/candidate:ro", "-v", "/w/pipeline:/pc:ro",
                                   "--mount", "type=bind,src=/in/x,dst=/inputs/x,readonly",
@@ -692,6 +692,17 @@ class LocalContainerTest(unittest.TestCase):
                         ["--name", "n", "--privileged", "--entrypoint", "bash", "img"]):
             with self.subTest(refused=refused), self.assertRaises(ValueError):
                 headless.parse_run(refused)
+
+    def test_the_lane_asks_for_host_managed_checks_and_isolation_they_lack_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            check = headless.contract_settings(headless.load_config(written(tmp, config(tmp))))["evaluation"]["check"]
+        self.assertEqual(check["execution"], "host_managed")
+        self.assertTrue(check["docker"].endswith("/libexec/procodex-local-container"))
+        # what a container would give and this runner cannot is refused, never accepted unenforced
+        for option, reason in ((["--network", "none"], "shares the worker's network"),
+                               (["--cap-drop", "ALL"], "no new privileges")):
+            with self.subTest(option=option), self.assertRaisesRegex(ValueError, reason):
+                headless.parse_run(["--name", "n", *option, "--entrypoint", "bash", "img"])
 
 
 if __name__ == "__main__":

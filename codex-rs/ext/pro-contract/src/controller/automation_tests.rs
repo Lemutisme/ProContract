@@ -617,6 +617,7 @@ async fn lane_with(ports: FakePorts, reference: Option<&str>) -> Lane {
         workspace_host_root: workspace.clone(),
         excluded_paths: Vec::new(),
         check: CheckEnvironment {
+            execution: crate::CheckExecution::Container,
             inputs: Vec::new(),
             docker: "docker".to_string(),
             image: "unused".to_string(),

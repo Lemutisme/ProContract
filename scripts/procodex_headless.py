@@ -36,14 +36,15 @@ a rest without an assessment withholds the request and fails the run.
 
 Execution. The executor environment is a local `codex exec-server` started through the
 `executor` subcommand, which drops to the configured executor user when the driver runs as
-root. Candidate checks run through the `local-container` subcommand, a docker-compatible
-runner for exactly the commands the check pipeline issues: it copies each read-only mount,
-places the copy at its container path by a link, and runs the pipeline as the configured check
-user, one check at a time, stopping every process of that user after each. It is not Docker's
-isolation: no network namespace of its own (`--network none` is accepted but not enforced; the
-host's network policy applies), no resource limits of its own, and the container paths are
-absolute paths of the worker. The controller's state (CODEX_HOME, the ledger and blobs) stays
-readable only by the driver's user.
+root. Candidate checks are host-managed (the lane's `execution: host_managed`): they run through
+the `local-container` subcommand, a docker-compatible runner for exactly the commands the check
+pipeline issues. It copies each read-only mount, places the copy at its container path by a
+link, and runs the pipeline as the configured check user with no new privileges, one check at a
+time, stopping every process of that user after each. A check shares the worker's network, its
+filesystem as far as the check user's permissions allow, and its resource limits; the container
+paths are absolute paths of the worker. The runner refuses the isolation it cannot give (a
+network or capability option), rather than accept it unenforced. The controller's state
+(CODEX_HOME, the ledger and blobs) stays readable only by the driver's user.
 
 State. Everything a task needs is under `state_dir`: CODEX_HOME and driver.json. Once a run
 uses the live state it removes any earlier snapshot, and at its exit it writes its own
@@ -733,6 +734,9 @@ def contract_settings(config: dict) -> dict:
             "workspace_host_root": config["workspace"],
             "excluded_paths": [".git", ".venv", "node_modules", "target", "__pycache__", ".procodex"],
             "check": {
+                # no Docker here: the checks run through this driver's own runner, and ask it only for the isolation
+                # it gives (procodex-local-container)
+                "execution": "host_managed",
                 "docker": str(runtime_root() / "libexec" / "procodex-local-container"),
                 "image": CHECK_IMAGE,
                 "user": check_user,
@@ -886,7 +890,7 @@ def command_executor(config_path: Path) -> int:
 # --- the local check runner ----------------------------------------------------------------
 
 def parse_run(args: list[str]) -> dict:
-    """The subset of `docker run` the check pipeline issues; anything else is refused."""
+    """The subset of `docker run` the check pipeline issues for a host-managed check; anything else is refused."""
     run = {"name": None, "user": None, "mounts": [], "entrypoint": None, "image": None, "command": []}
     index = 0
     while index < len(args):
@@ -902,10 +906,13 @@ def parse_run(args: list[str]) -> dict:
                 if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,200}", value):
                     raise ValueError("invalid container name")
                 run["name"] = value
-            elif flag == "--network" and value != "none":
-                raise ValueError(f"unsupported network {value!r}")
-            elif flag == "--cap-drop" and value != "ALL":
-                raise ValueError(f"unsupported capability drop {value!r}")
+            elif flag == "--network":
+                # the isolation this runner cannot give is refused, never accepted unenforced
+                raise ValueError(f"--network {value} is not supported: a host-managed check shares the worker's "
+                                 "network")
+            elif flag == "--cap-drop":
+                raise ValueError(f"--cap-drop {value} is not supported: a host-managed check runs as the check user "
+                                 "with no new privileges")
             elif flag == "--security-opt" and value != "no-new-privileges":
                 raise ValueError(f"unsupported security option {value!r}")
             elif flag == "--user":

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use pretty_assertions::assert_eq;
 
 use super::CheckEnvironment;
+use super::CheckExecution;
 use super::EvaluationProfile;
 use super::EvidenceSettings;
 use super::Settings;
@@ -63,6 +64,7 @@ fn an_evaluation_profile_loads_with_defaults() {
                     "executable".to_string()
                 ],
                 check: CheckEnvironment {
+                    execution: crate::CheckExecution::Container,
                     inputs: Vec::new(),
                     docker: "docker".to_string(),
                     image: "img:tag".to_string(),
@@ -129,6 +131,25 @@ fn authorized_mcp_servers_are_read_and_absent_unless_granted() {
     })
     .unwrap();
     assert!(value.get("authorized_mcp_servers").is_none());
+}
+
+#[test]
+fn checks_run_in_containers_unless_the_host_manages_them() {
+    let check = |execution: &str| {
+        serde_json::from_str::<CheckEnvironment>(&format!(
+            r#"{{"docker":"d","image":"i","user":"1:1","candidate_mount":"/c","timeout_secs":1,
+                "build_command":null,"candidate_command":null{execution}}}"#
+        ))
+    };
+    let default = check("").unwrap();
+    assert_eq!(default.execution, CheckExecution::Container);
+    // a check environment without the mode serializes as it did
+    assert!(serde_json::to_value(&default).unwrap().get("execution").is_none());
+    assert_eq!(
+        check(r#","execution":"host_managed""#).unwrap().execution,
+        CheckExecution::HostManaged
+    );
+    assert!(check(r#","execution":"sandbox""#).is_err());
 }
 
 #[test]
