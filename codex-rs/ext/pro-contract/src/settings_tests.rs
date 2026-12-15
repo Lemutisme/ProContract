@@ -144,7 +144,12 @@ fn checks_run_in_containers_unless_the_host_manages_them() {
     let default = check("").unwrap();
     assert_eq!(default.execution, CheckExecution::Container);
     // a check environment without the mode serializes as it did
-    assert!(serde_json::to_value(&default).unwrap().get("execution").is_none());
+    assert!(
+        serde_json::to_value(&default)
+            .unwrap()
+            .get("execution")
+            .is_none()
+    );
     assert_eq!(
         check(r#","execution":"host_managed""#).unwrap().execution,
         CheckExecution::HostManaged
